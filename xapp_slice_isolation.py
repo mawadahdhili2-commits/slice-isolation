@@ -159,7 +159,7 @@ def get_scenario_configs(scenario: Scenario) -> List[SliceConfig]:
     if scenario == Scenario.NVS_RATE_UNBALANCED:
         return [SliceConfig(1, "rate_wide", N, mbps_rsvd=15.0, mbps_ref=NVS_REF_MBPS),
                 SliceConfig(2, "rate_narrow", N, mbps_rsvd=3.0, mbps_ref=NVS_REF_MBPS)]
-    raise ValueError(scenario)
+    raise ValueError(f"Scénario inconnu: {scenario}")
 
 
 # =============================================================================
@@ -201,7 +201,7 @@ class LoggingManager:
             self.logger.log(logging.ERROR if entry.event_type == "ERROR" else logging.INFO, msg)
 
     def _e(self, etype, details, scenario=None):
-        sc = scenario.value if hasattr(scenario, "value") else scenario
+        sc = scenario.value if hasattr(sc, "value") else scenario
         self.log(LogEntry(datetime.now().isoformat(), etype, details, sc))
 
     def info(self, message, scenario=None):
@@ -257,7 +257,7 @@ class SecurityMonitor:
     def update(self, slice_id: int, throughput: float):
         self.current[slice_id] = throughput
 
-    def detect_anomaly(self, slice_id: int, threshold_pct: float = 10.0) -> bool:
+    def detect_anomaly(self, slice_id: int, threshold_pct: float = 30.0) -> bool:
         if slice_id not in self.baselines:
             return False
         base = self.baselines[slice_id]
@@ -266,7 +266,7 @@ class SecurityMonitor:
             return False
         drop_pct = (base - curr) / base * 100
         if drop_pct > threshold_pct:
-            self.anomaly_detector = AnomalyDetector(logger)
+            self.anomalies += 1
             event = {
                 "event_type": "SECURITY_ANOMALY",
                 "slice_id": slice_id,
@@ -302,17 +302,17 @@ class SecurityMonitor:
 
 class AnomalyDetectorAI:
     """Détecteur d'anomalie basé sur Isolation Forest (apprentissage non supervisé, scikit-learn)."""
-    
+
     def __init__(self, logger: LoggingManager, contamination: float = 0.1):
         self.logger = logger
         self.model = IsolationForest(contamination=contamination, random_state=42)
         self.is_trained = False
         self.feature_names = ["throughput_mbps", "prb_allocated", "latency_ms"]
-    
-    def extract_features(self, slice_id: int, throughput: float, 
+
+    def extract_features(self, slice_id: int, throughput: float,
                          prb_allocated: int, latency_ms: float) -> List[float]:
         return [throughput, float(prb_allocated), float(latency_ms)]
-    
+
     def train(self, features: List[List[float]]):
         if not SKLEARN_AVAILABLE:
             self.logger.error("scikit-learn non installé. Installez avec: pip install scikit-learn --break-system-packages", None)
@@ -323,7 +323,7 @@ class AnomalyDetectorAI:
         self.model.fit(np.array(features))
         self.is_trained = True
         self.logger.info(f"IA (Isolation Forest) entraînée sur {len(features)} échantillons normaux", None)
-    
+
     def predict(self, features: List[float]) -> tuple:
         if not self.is_trained:
             return False, 0.0
@@ -343,19 +343,18 @@ class AutonomousAgent:
         self.xapp = xapp
         self.actions_taken = 0
 
-    def evaluate_and_act(self, slice_id: int, throughput: float, 
+    def evaluate_and_act(self, slice_id: int, throughput: float,
                          baseline: float, prb_allocated: int, latency_ms: float):
-        rule_anomaly = self.anomaly_detector.detect(slice_id)
-        
+        rule_anomaly = self.anomaly_detector.detect_anomaly(slice_id)
         features = self.ia_detector.extract_features(slice_id, throughput, prb_allocated, latency_ms)
         ia_anomaly, ia_score = self.ia_detector.predict(features)
-        
+
         if rule_anomaly or ia_anomaly:
             self.security_monitor.anomalies += 1
             action = self._choose_countermeasure(slice_id, throughput, baseline)
             self.security_monitor.apply_countermeasure(slice_id, action)
             self.actions_taken += 1
-            
+
             event = {
                 "event_type": "AI_ANOMALY_DETECTED",
                 "slice_id": slice_id,
@@ -870,19 +869,19 @@ def main():
     print("PHASE D'ENTRAÎNEMENT IA (Isolation Forest)")
     print("Mesurez le trafic NORMAL (sans attaque) pour chaque tranche")
     print("="*60 + "\n")
-    
+
     xapp = SliceIsolationXApp(adapter, logger, args.duration,
                               [Scenario(s) for s in args.scenarios],
                               num_iterations=args.iterations)
-    
+
     configs = get_scenario_configs(Scenario(args.scenarios[0]) if args.scenarios else Scenario.STATIC_BALANCED)
     training_features = xapp._collect_training_features(configs)
     xapp.ia_detector.train(training_features)
-    
+
     print("\n" + "="*60)
     print("FIN DE L'ENTRAÎNEMENT IA - Début des expériences")
     print("="*60 + "\n")
-    
+
     try:
         xapp.run_all()
     except KeyboardInterrupt:
