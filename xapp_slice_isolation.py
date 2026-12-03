@@ -266,7 +266,7 @@ class SecurityMonitor:
             return False
         drop_pct = (base - curr) / base * 100
         if drop_pct > threshold_pct:
-            self.anomalies += 1
+            self.anomaly_detector = AnomalyDetector(logger)
             event = {
                 "event_type": "SECURITY_ANOMALY",
                 "slice_id": slice_id,
