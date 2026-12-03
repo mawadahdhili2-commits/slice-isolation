@@ -875,7 +875,7 @@ def main():
                               [Scenario(s) for s in args.scenarios],
                               num_iterations=args.iterations)
     
-    configs = get_scenario_configs(args.scenarios[0] if args.scenarios else Scenario.STATIC_BALANCED)
+    configs = get_scenario_configs(Scenario(args.scenarios[0]) if args.scenarios else Scenario.STATIC_BALANCED)
     training_features = xapp._collect_training_features(configs)
     xapp.ia_detector.train(training_features)
     
