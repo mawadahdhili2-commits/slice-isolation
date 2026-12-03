@@ -567,7 +567,7 @@ class SliceIsolationXApp:
         self.created: List[int] = []
         self.sc: Optional[Scenario] = None
         self.security_monitor = SecurityMonitor(logger)
-        self.anomaly_detector = AnomalyDetector(logger)
+        self.anomaly_detector = self.security_monitor
         self.ia_detector = ia_detector if ia_detector else AnomalyDetectorAI(logger)
         self.autonomous_agent = AutonomousAgent(logger, self.security_monitor,
                                                 self.anomaly_detector, self,
