@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """
-xApp Slice Isolation - Phase 2 (v4 FINAL, avec IA intégrée et détection automatique des UEs)
-============================================================================================
-Fonctionnalités :
-- Connexion au RIC FlexRIC via E2
-- Découverte automatique des UEs (RNTI + IP via network namespaces)
-- Création et association de slices STATIC / NVS-RATE
-- Mesure iperf3 AUTOMATIQUE (plus besoin de saisir manuellement)
-- Détection d'anomalie par Isolation Forest (scikit-learn)
-- Agent autonome : contre-mesure ISOLATION_BOOST ou RATE_LIMIT
+xApp Slice Isolation - Phase 2 (v4 FINAL avec IA intégrée)
+===========================================================================
+
+Nouveautés v4 FINAL :
+- Découverte automatique des IP des UE via network namespaces
+- Mesure iperf3 automatique (subprocess)
+- Sécurité par tranche : détection d'anomalie + contre-mesure
+- Agent autonome IA : Isolation Forest (scikit-learn, non supervisé)
 - Itérations multiples avec moyenne des débits
 - Logging JSONL complet
 
@@ -151,17 +150,25 @@ class ScenarioResult:
 def get_scenario_configs(scenario: Scenario) -> List[SliceConfig]:
     S, N = SliceAlgorithm.STATIC, SliceAlgorithm.NVS_RATE
     if scenario == Scenario.STATIC_BALANCED:
-        return [SliceConfig(1, "slice_bal_1", S, pos_low=0, pos_high=6),
-                SliceConfig(2, "slice_bal_2", S, pos_low=7, pos_high=13)]
+        return [
+            SliceConfig(1, "slice_bal_1", S, pos_low=0, pos_high=6),
+            SliceConfig(2, "slice_bal_2", S, pos_low=7, pos_high=13),
+        ]
     if scenario == Scenario.STATIC_UNBALANCED:
-        return [SliceConfig(1, "slice_wide", S, pos_low=0, pos_high=10),
-                SliceConfig(2, "slice_narrow", S, pos_low=11, pos_high=13)]
+        return [
+            SliceConfig(1, "slice_wide", S, pos_low=0, pos_high=10),
+            SliceConfig(2, "slice_narrow", S, pos_low=11, pos_high=13),
+        ]
     if scenario == Scenario.NVS_RATE_BALANCED:
-        return [SliceConfig(1, "rate_bal_1", N, mbps_rsvd=9.0, mbps_ref=NVS_REF_MBPS),
-                SliceConfig(2, "rate_bal_2", N, mbps_rsvd=9.0, mbps_ref=NVS_REF_MBPS)]
+        return [
+            SliceConfig(1, "rate_bal_1", N, mbps_rsvd=9.0, mbps_ref=NVS_REF_MBPS),
+            SliceConfig(2, "rate_bal_2", N, mbps_rsvd=9.0, mbps_ref=NVS_REF_MBPS),
+        ]
     if scenario == Scenario.NVS_RATE_UNBALANCED:
-        return [SliceConfig(1, "rate_wide", N, mbps_rsvd=15.0, mbps_ref=NVS_REF_MBPS),
-                SliceConfig(2, "rate_narrow", N, mbps_rsvd=3.0, mbps_ref=NVS_REF_MBPS)]
+        return [
+            SliceConfig(1, "rate_wide", N, mbps_rsvd=15.0, mbps_ref=NVS_REF_MBPS),
+            SliceConfig(2, "rate_narrow", N, mbps_rsvd=3.0, mbps_ref=NVS_REF_MBPS),
+        ]
     raise ValueError(f"Scénario inconnu: {scenario}")
 
 
@@ -552,7 +559,7 @@ class FlexRICAdapter:
 
 
 # =============================================================================
-# XAPP PRINCIPAL (v4 avec itérations + sécurité + IA automatique)
+# XAPP PRINCIPAL (v4 FINAL avec itérations + sécurité + IA autonome)
 # =============================================================================
 class SliceIsolationXApp:
     def __init__(self, adapter: FlexRICAdapter, logger: LoggingManager,
@@ -574,8 +581,6 @@ class SliceIsolationXApp:
         self.autonomous_agent = AutonomousAgent(logger, self.security_monitor,
                                                 self.anomaly_detector, self,
                                                 self.ia_detector)
-        # Découverte automatique des IP des UEs via network namespaces
-        self.ue_ips: Dict[str, str] = {}  # rnti -> ip
 
     def _do(self, op: SliceOperation, payload: Dict, msg) -> bool:
         self.log.command_sent(op, payload, self.sc)
@@ -661,20 +666,18 @@ class SliceIsolationXApp:
     def _collect_throughputs(self, configs) -> Dict[int, float]:
         """Mesure automatiquement le débit de chaque tranche via iperf3."""
         throughputs = {}
-        # Associer UEs aux slices via RNTI
-        ue_list = list(self.a.rntis.keys()) if hasattr(self.a, 'rntis') else []
-        if len(ue_ips := self.a if hasattr(self.a, 'ue_ips') else {}) == 0:
-            pass
-        
-        # Pour chaque slice, on tente de mesurer via iperf3
-        for c in configs:
-            slice_id = c.slice_id
-            # Tenter de mesurer via iperf3 entre ue1 et ue2
+        # Découvrir les IPs si pas encore fait
+        if not hasattr(self, 'ue_ips') or not self.ue_ips:
+            self.ue_ips = self._discover_ue_ips()
+
+        for config in configs:
+            slice_id = config.slice_id
+            # Mesurer le débit via iperf3 entre ue1 et ue2
             tp = self._run_iperf3_measurement()
             if tp is not None:
-                throughputs[c.slice_id] = tp
+                throughputs[cid] = tp
             else:
-                throughputs[c.slice_id] = 0.0
+                throughputs[cid] = 0.0
         return throughputs
 
     def _run_iperf3_measurement(self) -> Optional[float]:
@@ -685,18 +688,18 @@ class SliceIsolationXApp:
                 ["sudo", "ip", "netns", "exec", "ue1", "iperf3", "-s"],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE
             )
-            time.sleep(1)
-            
-            # Lancer client sur ue2
+            time.sleep(2)
+            # Lancer client sur ue2 vers ue1
             result = subprocess.run(
                 ["sudo", "ip", "netns", "exec", "ue2", "iperf3", "-c", "10.45.0.173", "-t", "10"],
                 capture_output=True, text=True, timeout=35
             )
-            
-            # Arrêter le serveur
             proc_server.terminate()
-            proc_server.wait(timeout=5)
-            
+            try:
+                proc_server.wait(timeout=5)
+            except:
+                proc_server.kill()
+
             # Parser le résultat
             match = re.search(r"(\d+\.?\d*)\s+Mbits/sec\s*receiver", result.stdout)
             if match:
@@ -753,7 +756,7 @@ class SliceIsolationXApp:
                 time.sleep(SETTLE_AFTER_CONTROL_S)
                 verified = self.verify_state(configs, assoc)
 
-                self.log.info(">>> MESURE IPERF3 EN COURS (config active pour "
+                self.log.info(">>> START IPERF3 NOW (config active pour "
                               f"{self.duration}s) <<<", scenario)
                 time.sleep(self.duration)
 
@@ -909,7 +912,7 @@ def main():
 
     print("\n" + "="*60)
     print("PHASE D'ENTRAÎNEMENT IA (Isolation Forest)")
-    print("L'xApp va mesurer automatiquement le débit via iperf3")
+    print("Mesurez le trafic NORMAL (sans attaque) pour chaque tranche")
     print("="*60 + "\n")
     
     xapp = SliceIsolationXApp(adapter, logger, args.duration,
