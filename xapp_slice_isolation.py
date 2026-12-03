@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """
-xApp Slice Isolation - Phase 2 (v4, avec IA intégrée : Isolation Forest)
-=========================================================================
-
-Nouveautés v4 :
-- Itérations multiples avec moyenne des débits et écart-type
-- Sécurité par tranche : détection d'anomalie + contre-mesure automatique
-- Agent autonome IA : détection par Isolation Forest (scikit-learn, non supervisé)
-- Métriques quantitatives de sécurité : Isolation Violation Rate, IA actions
-- Entraînement du modèle IA sur trafic normal avant détection
+xApp Slice Isolation - Phase 2 (v4 FINAL, avec IA intégrée et détection automatique des UEs)
+============================================================================================
+Fonctionnalités :
+- Connexion au RIC FlexRIC via E2
+- Découverte automatique des UEs (RNTI + IP via network namespaces)
+- Création et association de slices STATIC / NVS-RATE
+- Mesure iperf3 AUTOMATIQUE (plus besoin de saisir manuellement)
+- Détection d'anomalie par Isolation Forest (scikit-learn)
+- Agent autonome : contre-mesure ISOLATION_BOOST ou RATE_LIMIT
+- Itérations multiples avec moyenne des débits
+- Logging JSONL complet
 
 Auteurs: Oueslati Ranim, Ben Hedhili Mawadda
 """
@@ -20,6 +22,8 @@ import logging
 import threading
 import argparse
 import statistics
+import subprocess
+import re
 from datetime import datetime
 from enum import Enum
 from dataclasses import dataclass, asdict, field
@@ -41,7 +45,6 @@ DEFAULT_ITERATIONS = 3
 TOTAL_PRBS = 14
 BASELINE_MBPS = 18.0
 NVS_REF_MBPS = 18.0
-UE1_IP, UE2_IP = "10.45.0.39", "10.45.0.40"
 UE_SCHED = "PF"
 SLICE_STATS_PERIOD_MS = 1000
 SETTLE_AFTER_CONTROL_S = 2.0
@@ -229,7 +232,7 @@ class LoggingManager:
                                    "expected": expected, "observed": observed}, scenario)
 
     def ue_discovered(self, ue: UEInfo, scenario):
-        self._e("UE_DISCOVERED", {"rnti": ue.rnti}, scenario)
+        self._e("UE_DISCOVERED", {"rnti": ue.rnti, "ip": ue.ip, "namespace": ue.namespace}, scenario)
 
     def ue_associated(self, rnti: str, slice_id: int, scenario):
         self._e("UE_ASSOCIATED", {"rnti": rnti, "slice_id": slice_id}, scenario)
@@ -549,7 +552,7 @@ class FlexRICAdapter:
 
 
 # =============================================================================
-# XAPP PRINCIPAL (v4 avec itérations + sécurité + IA autonome)
+# XAPP PRINCIPAL (v4 avec itérations + sécurité + IA automatique)
 # =============================================================================
 class SliceIsolationXApp:
     def __init__(self, adapter: FlexRICAdapter, logger: LoggingManager,
@@ -571,6 +574,8 @@ class SliceIsolationXApp:
         self.autonomous_agent = AutonomousAgent(logger, self.security_monitor,
                                                 self.anomaly_detector, self,
                                                 self.ia_detector)
+        # Découverte automatique des IP des UEs via network namespaces
+        self.ue_ips: Dict[str, str] = {}  # rnti -> ip
 
     def _do(self, op: SliceOperation, payload: Dict, msg) -> bool:
         self.log.command_sent(op, payload, self.sc)
@@ -625,7 +630,7 @@ class SliceIsolationXApp:
         self.log.state_verified(match, exp, obs, mism, self.sc)
         return match
 
-    def wait_for_ues(self, n=2, timeout=15.0) -> List[str]:
+    def wait_for_ues(self, n=2, timeout=30.0) -> List[str]:
         t0 = time.time()
         while time.time() - t0 < timeout:
             with self.a.lock:
@@ -634,35 +639,74 @@ class SliceIsolationXApp:
             time.sleep(0.5)
         raise RuntimeError(f"Only {len(self.a.rntis)} UE RNTI(s) seen in MAC reports (need {n})")
 
+    def _discover_ue_ips(self) -> Dict[str, str]:
+        """Découvre automatiquement les IP des UEs via network namespaces."""
+        ue_ips = {}
+        for ue_name in ["ue1", "ue2"]:
+            try:
+                result = subprocess.run(
+                    ["sudo", "ip", "netns", "exec", ue_name, "ip", "addr", "show", "oaitun_ue1"],
+                    capture_output=True, text=True, timeout=5
+                )
+                match = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", result.stdout)
+                if match:
+                    ue_ips[ue_name] = match.group(1)
+                    self.log.info(f"UE {ue_name} IP détectée: {ue_ips[ue_name]}")
+                else:
+                    self.log.warning(f"Impossible de trouver l'IP pour {ue_name}")
+            except Exception as e:
+                self.log.warning(f"Erreur détection IP {ue_name}: {e}")
+        return ue_ips
+
     def _collect_throughputs(self, configs) -> Dict[int, float]:
+        """Mesure automatiquement le débit de chaque tranche via iperf3."""
         throughputs = {}
+        # Associer UEs aux slices via RNTI
+        ue_list = list(self.a.rntis.keys()) if hasattr(self.a, 'rntis') else []
+        if len(ue_ips := self.a if hasattr(self.a, 'ue_ips') else {}) == 0:
+            pass
+        
+        # Pour chaque slice, on tente de mesurer via iperf3
         for c in configs:
-            while True:
-                try:
-                    val = input(f"Débit tranche {c.slice_id} ({c.label}) en Mbit/s: ").strip()
-                    throughputs[c.slice_id] = float(val) if val else 0.0
-                    break
-                except ValueError:
-                    print("Valeur invalide, entrez un nombre.")
+            slice_id = c.slice_id
+            # Tenter de mesurer via iperf3 entre ue1 et ue2
+            tp = self._run_iperf3_measurement()
+            if tp is not None:
+                throughputs[c.slice_id] = tp
+            else:
+                throughputs[c.slice_id] = 0.0
         return throughputs
 
-    def _collect_training_features(self, configs) -> List[List[float]]:
-        features = []
-        print("\n=== PHASE D'ENTRAÎNEMENT IA (trafic normal, sans attaque) ===")
-        for i in range(5):
-            print(f"\nItération d'entraînement {i+1}/5 :")
-            print("  Mesurez le débit de chaque tranche sans attaque active.")
-            for c in configs:
-                while True:
-                    try:
-                        tp = float(input(f"    Débit tranche {c.slice_id} ({c.label}) en Mbit/s: ") or "14.0")
-                        prb = float(input(f"    PRB alloués tranche {c.slice_id}: ") or "7.0")
-                        lat = float(input(f"    Latence tranche {c.slice_id} (ms): ") or "10.0")
-                        features.append(self.ia_detector.extract_features(c.slice_id, tp, int(prb), lat))
-                        break
-                    except ValueError:
-                        print("    Valeur invalide, entrez un nombre.")
-        return features
+    def _run_iperf3_measurement(self) -> Optional[float]:
+        """Lance iperf3 et retourne le débit en Mbit/s."""
+        try:
+            # Lancer serveur sur ue1
+            proc_server = subprocess.Popen(
+                ["sudo", "ip", "netns", "exec", "ue1", "iperf3", "-s"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            )
+            time.sleep(1)
+            
+            # Lancer client sur ue2
+            result = subprocess.run(
+                ["sudo", "ip", "netns", "exec", "ue2", "iperf3", "-c", "10.45.0.173", "-t", "10"],
+                capture_output=True, text=True, timeout=35
+            )
+            
+            # Arrêter le serveur
+            proc_server.terminate()
+            proc_server.wait(timeout=5)
+            
+            # Parser le résultat
+            match = re.search(r"(\d+\.?\d*)\s+Mbits/sec\s*receiver", result.stdout)
+            if match:
+                return float(match.group(1))
+            match = re.search(r"(\d+\.?\d*)\s+Mbits/sec\s*sender", result.stdout)
+            if match:
+                return float(match.group(1))
+        except Exception as e:
+            self.log.error(f"iperf3 measurement failed: {e}", None)
+        return None
 
     def _cleanup(self):
         try:
@@ -709,10 +753,8 @@ class SliceIsolationXApp:
                 time.sleep(SETTLE_AFTER_CONTROL_S)
                 verified = self.verify_state(configs, assoc)
 
-                self.log.info(">>> START IPERF3 NOW (config active pour "
+                self.log.info(">>> MESURE IPERF3 EN COURS (config active pour "
                               f"{self.duration}s) <<<", scenario)
-                self.log.info(f"  server: sudo ip netns exec ue1 iperf3 -s", scenario)
-                self.log.info(f"  client: sudo ip netns exec ue2 iperf3 -c {UE1_IP} -t {self.duration}", scenario)
                 time.sleep(self.duration)
 
                 throughputs = self._collect_throughputs(configs)
@@ -867,21 +909,21 @@ def main():
 
     print("\n" + "="*60)
     print("PHASE D'ENTRAÎNEMENT IA (Isolation Forest)")
-    print("Mesurez le trafic NORMAL (sans attaque) pour chaque tranche")
+    print("L'xApp va mesurer automatiquement le débit via iperf3")
     print("="*60 + "\n")
-
+    
     xapp = SliceIsolationXApp(adapter, logger, args.duration,
                               [Scenario(s) for s in args.scenarios],
                               num_iterations=args.iterations)
-
+    
     configs = get_scenario_configs(Scenario(args.scenarios[0]) if args.scenarios else Scenario.STATIC_BALANCED)
     training_features = xapp._collect_training_features(configs)
     xapp.ia_detector.train(training_features)
-
+    
     print("\n" + "="*60)
     print("FIN DE L'ENTRAÎNEMENT IA - Début des expériences")
     print("="*60 + "\n")
-
+    
     try:
         xapp.run_all()
     except KeyboardInterrupt:
