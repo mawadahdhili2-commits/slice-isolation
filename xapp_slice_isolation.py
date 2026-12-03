@@ -257,7 +257,7 @@ class SecurityMonitor:
     def update(self, slice_id: int, throughput: float):
         self.current[slice_id] = throughput
 
-    def detect_anomaly(self, slice_id: int, threshold_pct: float = 30.0) -> bool:
+    def detect_anomaly(self, slice_id: int, threshold_pct: float = 10.0) -> bool:
         if slice_id not in self.baselines:
             return False
         base = self.baselines[slice_id]
