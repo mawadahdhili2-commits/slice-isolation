@@ -201,7 +201,7 @@ class LoggingManager:
             self.logger.log(logging.ERROR if entry.event_type == "ERROR" else logging.INFO, msg)
 
     def _e(self, etype, details, scenario=None):
-        sc = scenario.value if hasattr(sc, "value") else scenario
+        sc = scenario.value if hasattr(scenario, "value") else scenario
         self.log(LogEntry(datetime.now().isoformat(), etype, details, sc))
 
     def info(self, message, scenario=None):
@@ -315,7 +315,7 @@ class AnomalyDetectorAI:
 
     def train(self, features: List[List[float]]):
         if not SKLEARN_AVAILABLE:
-            self.logger.error("scikit-learn non installé. Installez avec: pip install scikit-learn --break-system-packages", None)
+            self.logger.error("scikit-learn non installé. Installez avec: pip install scikit-learn", None)
             return
         if len(features) < 5:
             self.logger.error("Pas assez de données pour entraîner l'IA (minimum 5 échantillons)", None)
