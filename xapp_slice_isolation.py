@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-xApp Slice Isolation - Phase 2 (v4 FINAL avec IA intégrée et détection automatique des UE)
+xApp Slice Isolation - Phase 2 (v4 FINAL, avec IA intégrée et sécurité complète)
 ===========================================================================
 
-Nouveautés v4 FINAL :
+Fonctionnalités :
 - Connexion au Near-RT RIC FlexRIC via E2
 - Découverte automatique des UEs (RNTI + IP via network namespaces)
 - Création et association de slices STATIC / NVS-RATE
@@ -256,8 +256,6 @@ class LoggingManager:
 # SÉCURITÉ PAR TRANCHE + IA
 # =============================================================================
 class SecurityMonitor:
-    """Surveille le débit de chaque tranche et détecte les anomalies."""
-
     def __init__(self, logger: LoggingManager):
         self.logger = logger
         self.baselines: Dict[int, float] = {}
