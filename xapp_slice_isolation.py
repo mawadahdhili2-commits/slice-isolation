@@ -46,7 +46,6 @@ DEFAULT_ITERATIONS = 3
 TOTAL_PRBS = 14
 BASELINE_MBPS = 18.0
 NVS_REF_MBPS = 18.0
-UE1_IP, UE2_IP = "10.45.0.173", "10.45.0.174"
 UE_SCHED = "PF"
 SLICE_STATS_PERIOD_MS = 1000
 SETTLE_AFTER_CONTROL_S = 2.0
@@ -584,7 +583,6 @@ class SliceIsolationXApp:
         self.autonomous_agent = AutonomousAgent(logger, self.security_monitor,
                                                 self.anomaly_detector, self,
                                                 self.ia_detector)
-        self.ue_ips: Dict[str, str] = {}
 
     def _do(self, op: SliceOperation, payload: Dict, msg) -> bool:
         self.log.command_sent(op, payload, self.sc)
@@ -677,9 +675,9 @@ class SliceIsolationXApp:
             slice_id = c.slice_id
             tp = self._run_iperf3_measurement()
             if tp is not None:
-                throughputs[cid] = tp
+                throughputs[slice_id] = tp
             else:
-                throughputs[cid] = 0.0
+                throughputs[slice_id] = 0.0
         return throughputs
 
     def _run_iperf3_measurement(self) -> Optional[float]:
