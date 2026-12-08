@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-xApp Slice Isolation - Phase 2 (v4 FINAL, Production Ready)
+xApp Slice Isolation - Phase 2 (v4 FINAL avec IA intégrée)
 ===========================================================================
 
 Architecture :
 1. Connexion au Near-RT RIC FlexRIC via E2
 2. Découverte automatique des UEs (RNTI + IP via network namespaces)
 3. Création et association de slices STATIC / NVS-RATE
-4. Mesure automatique du débit via iperf3 (subprocess)
+4. Mesure automatique du débit via iperf3
 5. Détection d'anomalie par Isolation Forest (scikit-learn, non supervisé)
 6. Agent autonome : contre-mesure ISOLATION_BOOST ou RATE_LIMIT
 - Itérations multiples avec moyenne des débits et écart-type
@@ -256,7 +256,7 @@ class LoggingManager:
 # SÉCURITÉ PAR TRANCHE + IA
 # =============================================================================
 class SecurityMonitor:
-    """Surveille le débit de chaque tranche et détecte les anomalies d'isolation."""
+    """Surveille le débit de chaque tranche et détecte les anomalies."""
 
     def __init__(self, logger: LoggingManager):
         self.logger = logger
@@ -267,7 +267,6 @@ class SecurityMonitor:
 
     def set_baseline(self, slice_id: int, throughput: float):
         self.baselines[slice_id] = throughput
-        self.logger.info(f"Baseline slice {slice_id}: {throughput} Mbit/s")
 
     def update(self, slice_id: int, throughput: float):
         self.current[slice_id] = throughput
@@ -671,7 +670,6 @@ class SliceIsolationXApp:
     def _collect_throughputs(self, configs) -> Dict[int, float]:
         """Mesure automatiquement le débit de chaque tranche via iperf3."""
         throughputs = {}
-        # Découvrir les IPs si pas encore fait
         if not hasattr(self, 'ue_ips') or not self.ue_ips:
             self.ue_ips = self._discover_ue_ips()
 
@@ -687,13 +685,11 @@ class SliceIsolationXApp:
     def _run_iperf3_measurement(self) -> Optional[float]:
         """Lance iperf3 et retourne le débit en Mbit/s."""
         try:
-            # Lancer serveur sur ue1
             proc_server = subprocess.Popen(
                 ["sudo", "ip", "netns", "exec", "ue1", "iperf3", "-s"],
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE
             )
             time.sleep(2)
-            # Lancer client sur ue2 vers ue1
             result = subprocess.run(
                 ["sudo", "ip", "netns", "exec", "ue2", "iperf3", "-c", "10.45.0.173", "-t", "10"],
                 capture_output=True, text=True, timeout=35
@@ -704,7 +700,6 @@ class SliceIsolationXApp:
             except:
                 proc_server.kill()
 
-            # Parser le résultat
             match = re.search(r"(\d+\.?\d*)\s+Mbits/sec\s*receiver", result.stdout)
             if match:
                 return float(match.group(1))
@@ -714,6 +709,25 @@ class SliceIsolationXApp:
         except Exception as e:
             self.log.error(f"iperf3 measurement failed: {e}", None)
         return None
+
+    def _collect_training_features(self, configs) -> List[List[float]]:
+        """Collecte les données d'entraînement pour l'IA (trafic normal)."""
+        features = []
+        print("\n=== PHASE D'ENTRAÎNEMENT IA (trafic normal, sans attaque) ===")
+        for i in range(5):
+            print(f"\nItération d'entraînement {i+1}/5 :")
+            print("  Mesurez le débit de chaque tranche sans attaque active.")
+            for c in configs:
+                while True:
+                    try:
+                        tp = float(input(f"    Débit tranche {c.slice_id} ({c.label}) en Mbit/s: ") or "14.0")
+                        prb = float(input(f"    PRB alloués tranche {c.slice_id}: ") or "7.0")
+                        lat = float(input(f"    Latence tranche {c.slice_id} (ms): ") or "10.0")
+                        features.append(self.ia_detector.extract_features(c.slice_id, tp, int(prb), lat))
+                        break
+                    except ValueError:
+                        print("    Valeur invalide, entrez un nombre.")
+        return features
 
     def _cleanup(self):
         try:
