@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """
-xApp Slice Isolation - Phase 2 (v4 FINAL avec IA intégrée)
+xApp Slice Isolation - Phase 2 (v4 FINAL, Production Ready)
 ===========================================================================
 
-Nouveautés v4 FINAL :
-- Découverte automatique des IP des UE via network namespaces
-- Mesure iperf3 automatique (subprocess)
-- Sécurité par tranche : détection d'anomalie + contre-mesure
-- Agent autonome IA : Isolation Forest (scikit-learn, non supervisé)
-- Itérations multiples avec moyenne des débits
-- Logging JSONL complet
+Architecture :
+1. Connexion au Near-RT RIC FlexRIC via E2
+2. Découverte automatique des UEs (RNTI + IP via network namespaces)
+3. Création et association de slices STATIC / NVS-RATE
+4. Mesure automatique du débit via iperf3 (subprocess)
+5. Détection d'anomalie par Isolation Forest (scikit-learn, non supervisé)
+6. Agent autonome : contre-mesure ISOLATION_BOOST ou RATE_LIMIT
+- Itérations multiples avec moyenne des débits et écart-type
+- Logging JSONL complet pour le rapport IEEE
 
 Auteurs: Oueslati Ranim, Ben Hedhili Mawadda
 """
@@ -254,6 +256,8 @@ class LoggingManager:
 # SÉCURITÉ PAR TRANCHE + IA
 # =============================================================================
 class SecurityMonitor:
+    """Surveille le débit de chaque tranche et détecte les anomalies d'isolation."""
+
     def __init__(self, logger: LoggingManager):
         self.logger = logger
         self.baselines: Dict[int, float] = {}
@@ -263,6 +267,7 @@ class SecurityMonitor:
 
     def set_baseline(self, slice_id: int, throughput: float):
         self.baselines[slice_id] = throughput
+        self.logger.info(f"Baseline slice {slice_id}: {throughput} Mbit/s")
 
     def update(self, slice_id: int, throughput: float):
         self.current[slice_id] = throughput
@@ -670,9 +675,8 @@ class SliceIsolationXApp:
         if not hasattr(self, 'ue_ips') or not self.ue_ips:
             self.ue_ips = self._discover_ue_ips()
 
-        for config in configs:
-            slice_id = config.slice_id
-            # Mesurer le débit via iperf3 entre ue1 et ue2
+        for c in configs:
+            slice_id = c.slice_id
             tp = self._run_iperf3_measurement()
             if tp is not None:
                 throughputs[cid] = tp
@@ -758,6 +762,8 @@ class SliceIsolationXApp:
 
                 self.log.info(">>> START IPERF3 NOW (config active pour "
                               f"{self.duration}s) <<<", scenario)
+                self.log.info(f"  server: sudo ip netns exec ue1 iperf3 -s", scenario)
+                self.log.info(f"  client: sudo ip netns exec ue2 iperf3 -c {UE1_IP} -t {self.duration}", scenario)
                 time.sleep(self.duration)
 
                 throughputs = self._collect_throughputs(configs)
