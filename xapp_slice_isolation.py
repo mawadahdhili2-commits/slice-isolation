@@ -1,22 +1,17 @@
 #!/usr/bin/env python3
 """
-xApp Slice Isolation - Phase 2 (v6)
+xApp Slice Isolation - Phase 2 (v4 FINAL avec IA intégrée et détection automatique des UE)
 ===========================================================================
 
-Corrections par rapport à v5 (d'après l'analyse du log) :
-- RNTI : suivi avec expiration (plus de RNTI périmés), option --rntis pour forcer
-  les RNTI des UE, avertissement si plus de 2 UE sont actifs
-- Pré-test de connectivité (ping des UE) AVANT de créer les tranches
-- Mesure échouée => débit None => itération invalide, JAMAIS interprétée comme attaque
-- Si le ping échoue après ASSOC : iperf3 est sauté (plus de blocage de 50 s)
-- Nettoyage fiable des processus iperf3 (même derrière sudo)
-- IA : entraînement AUTOMATIQUE (mesures réelles) par défaut, baseline par médiane,
-  features [débit, débit/baseline, latence], mode manuel conservé (--train-mode manual)
-- Latence non mesurée => valeur de repli issue de l'entraînement (signalée)
-- --require-state-match : ignore l'itération si l'état des tranches observé diffère
-
-Hypothèse topologique : slice i <-> UE i <-> namespace "ue{i}" (ue1, ue2).
-Le trafic iperf3 est généré depuis l'hôte (ou --client-ns) vers chaque UE (descendant).
+Nouveautés v4 FINAL :
+- Connexion au Near-RT RIC FlexRIC via E2
+- Découverte automatique des UEs (RNTI + IP via network namespaces)
+- Création et association de slices STATIC / NVS-RATE
+- Mesure automatique du débit via iperf3 (subprocess)
+- Détection d'anomalie par Isolation Forest (scikit-learn, non supervisé)
+- Agent autonome : contre-mesure ISOLATION_BOOST ou RATE_LIMIT
+- Itérations multiples avec moyenne des débits et écart-type
+- Logging JSONL complet pour le rapport IEEE
 
 Auteurs: Oueslati Ranim, Ben Hedhili Mawadda
 """
@@ -33,7 +28,7 @@ import re
 from datetime import datetime
 from enum import Enum
 from dataclasses import dataclass, asdict, field
-from typing import Optional, List, Dict, Any, Tuple
+from typing import Optional, List, Dict, Any
 from pathlib import Path
 
 try:
@@ -48,17 +43,12 @@ except ImportError:
 # =============================================================================
 DEFAULT_MEASUREMENT_DURATION = 30
 DEFAULT_ITERATIONS = 3
-DEFAULT_TRAIN_ITERATIONS = 15
-MIN_TRAIN_SAMPLES = 10
 TOTAL_PRBS = 14
+BASELINE_MBPS = 18.0
 NVS_REF_MBPS = 18.0
 UE_SCHED = "PF"
+SLICE_STATS_PERIOD_MS = 1000
 SETTLE_AFTER_CONTROL_S = 2.0
-VERIFY_TIMEOUT_S = 6.0
-IPERF_BASE_PORT = 5201
-UE_NAMESPACES = ["ue1", "ue2"]
-RNTI_MAX_AGE_S = 2.0
-IPERF_CLIENT_MARGIN_S = 15
 
 
 class SliceAlgorithm(Enum):
@@ -107,16 +97,6 @@ class SliceConfig:
         d["algorithm"] = SliceAlgorithm(d["algorithm"])
         return cls(**d)
 
-    def prb_allocated(self) -> int:
-        """Nombre de PRB alloués à la tranche d'après sa configuration."""
-        if self.algorithm == SliceAlgorithm.STATIC:
-            return int(self.pos_high - self.pos_low + 1)
-        if self.algorithm == SliceAlgorithm.NVS_RATE and self.mbps_ref:
-            return int(round(TOTAL_PRBS * self.mbps_rsvd / self.mbps_ref))
-        if self.algorithm == SliceAlgorithm.NVS_CAPACITY and self.percentage is not None:
-            return int(round(TOTAL_PRBS * self.percentage / 100))
-        return 0
-
 
 @dataclass
 class UEInfo:
@@ -142,11 +122,9 @@ class LogEntry:
 @dataclass
 class IterationResult:
     iteration: int
-    slice_throughputs: Dict[int, Optional[float]]
+    slice_throughputs: Dict[int, float]
     anomaly_detected: bool
     countermeasure_applied: bool
-    valid: bool = True
-    note: str = ""
 
 
 @dataclass
@@ -231,12 +209,8 @@ class LoggingManager:
             msg = f"[{sc}] {msg}"
         if entry.event_type == "STATE_OBSERVED":
             self.logger.debug(msg)
-        elif entry.event_type == "ERROR":
-            self.logger.error(msg)
-        elif entry.event_type == "WARNING":
-            self.logger.warning(msg)
         else:
-            self.logger.info(msg)
+            self.logger.log(logging.ERROR if entry.event_type == "ERROR" else logging.INFO, msg)
 
     def _e(self, etype, details, scenario=None):
         sc = scenario.value if hasattr(scenario, "value") else scenario
@@ -244,9 +218,6 @@ class LoggingManager:
 
     def info(self, message, scenario=None):
         self._e("INFO", {"message": message}, scenario)
-
-    def warning(self, message, scenario=None):
-        self._e("WARNING", {"message": message}, scenario)
 
     def error(self, message, scenario=None, exc: Optional[Exception] = None):
         d = {"message": message}
@@ -285,13 +256,14 @@ class LoggingManager:
 # SÉCURITÉ PAR TRANCHE + IA
 # =============================================================================
 class SecurityMonitor:
+    """Surveille le débit de chaque tranche et détecte les anomalies."""
+
     def __init__(self, logger: LoggingManager):
         self.logger = logger
         self.baselines: Dict[int, float] = {}
         self.current: Dict[int, float] = {}
         self.anomalies = 0
         self.countermeasures = 0
-        self.evaluations = 0
 
     def set_baseline(self, slice_id: int, throughput: float):
         self.baselines[slice_id] = throughput
@@ -300,7 +272,6 @@ class SecurityMonitor:
         self.current[slice_id] = throughput
 
     def detect_anomaly(self, slice_id: int, threshold_pct: float = 30.0) -> bool:
-        """Détection par règle (chute de débit). Incrémente le compteur d'anomalies."""
         if slice_id not in self.baselines:
             return False
         base = self.baselines[slice_id]
@@ -310,128 +281,123 @@ class SecurityMonitor:
         drop_pct = (base - curr) / base * 100
         if drop_pct > threshold_pct:
             self.anomalies += 1
-            self.logger.security_event({
+            event = {
                 "event_type": "SECURITY_ANOMALY",
                 "slice_id": slice_id,
                 "drop_pct": round(drop_pct, 2),
                 "baseline_mbps": base,
                 "current_mbps": curr,
-                "metric": "isolation_violation_rate",
-            })
+                "metric": "isolation_violation_rate"
+            }
+            self.logger.security_event(event)
             return True
         return False
 
     def apply_countermeasure(self, slice_id: int, action: str = "ISOLATION_BOOST") -> str:
         self.countermeasures += 1
-        self.logger.security_event({
+        event = {
             "event_type": "COUNTERMEASURE_APPLIED",
             "slice_id": slice_id,
             "action": action,
-            "metric": "security_response_count",
-        })
+            "metric": "security_response_count"
+        }
+        self.logger.security_event(event)
         return action
 
     def get_metrics(self) -> Dict[str, Any]:
+        total = self.anomalies + self.countermeasures
         return {
             "anomalies_detected": self.anomalies,
             "countermeasures_applied": self.countermeasures,
-            "evaluations": self.evaluations,
-            "detection_rate": round(self.anomalies / self.evaluations, 3) if self.evaluations else 0.0,
-            "metric_name": "isolation_violation_rate",
+            "detection_rate": round(self.anomalies / max(1, total), 3) if total > 0 else 0.0,
+            "metric_name": "isolation_violation_rate"
         }
 
 
 class AnomalyDetectorAI:
-    """Détecteur d'anomalie basé sur Isolation Forest (non supervisé, scikit-learn).
+    """Détecteur d'anomalie basé sur Isolation Forest (apprentissage non supervisé, scikit-learn)."""
 
-    Features : [débit (Mbit/s), débit / baseline de la tranche, latence (ms)].
-    """
-
-    def __init__(self, logger: LoggingManager, contamination: float = 0.05):
+    def __init__(self, logger: LoggingManager, contamination: float = 0.1):
         self.logger = logger
-        self.model = IsolationForest(n_estimators=200, contamination=contamination,
-                                     random_state=42)
+        self.model = IsolationForest(contamination=contamination, random_state=42)
         self.is_trained = False
-        self.feature_names = ["throughput_mbps", "throughput_ratio", "latency_ms"]
+        self.feature_names = ["throughput_mbps", "prb_allocated", "latency_ms"]
 
-    @staticmethod
-    def extract_features(throughput: float, baseline: float, latency_ms: float) -> List[float]:
-        ratio = throughput / baseline if baseline > 0 else 0.0
-        return [float(throughput), float(ratio), float(latency_ms)]
+    def extract_features(self, slice_id: int, throughput: float,
+                         prb_allocated: int, latency_ms: float) -> List[float]:
+        return [throughput, float(prb_allocated), float(latency_ms)]
 
-    def train(self, features: List[List[float]]) -> bool:
-        if len(features) < MIN_TRAIN_SAMPLES:
-            self.logger.error(f"Pas assez de données pour entraîner l'IA "
-                              f"({len(features)} < {MIN_TRAIN_SAMPLES} échantillons)", None)
-            return False
+    def train(self, features: List[List[float]]):
+        if not SKLEARN_AVAILABLE:
+            self.logger.error("scikit-learn non installé. Installez avec: pip install scikit-learn", None)
+            return
+        if len(features) < 5:
+            self.logger.error("Pas assez de données pour entraîner l'IA (minimum 5 échantillons)", None)
+            return
         self.model.fit(np.array(features))
         self.is_trained = True
         self.logger.info(f"IA (Isolation Forest) entraînée sur {len(features)} échantillons normaux", None)
-        return True
 
-    def predict(self, features: List[float]) -> Tuple[bool, float]:
+    def predict(self, features: List[float]) -> tuple:
         if not self.is_trained:
             return False, 0.0
-        x = np.array([features])
-        prediction = self.model.predict(x)[0]
-        score = self.model.decision_function(x)[0]
-        return bool(prediction == -1), float(score)
+        prediction = self.model.predict(np.array([features]))[0]
+        score = self.model.decision_function(np.array([features]))[0]
+        return prediction == -1, float(score)
 
 
 class AutonomousAgent:
     def __init__(self, logger: LoggingManager, security_monitor: SecurityMonitor,
-                 xapp: 'SliceIsolationXApp', ia_detector: AnomalyDetectorAI):
+                 anomaly_detector: Any, xapp: 'SliceIsolationXApp',
+                 ia_detector: AnomalyDetectorAI):
         self.logger = logger
         self.security_monitor = security_monitor
+        self.anomaly_detector = anomaly_detector
         self.ia_detector = ia_detector
         self.xapp = xapp
         self.actions_taken = 0
 
-    def evaluate_and_act(self, slice_id: int, throughput: float, baseline: float,
-                         prb_allocated: int, latency_ms: float) -> Tuple[bool, Optional[str]]:
-        """Retourne (anomalie_détectée, action_appliquée). N'est appelée que sur une mesure VALIDE."""
-        self.security_monitor.evaluations += 1
-
-        rule_anomaly = self.security_monitor.detect_anomaly(slice_id)  # compte déjà l'anomalie
-        features = self.ia_detector.extract_features(throughput, baseline, latency_ms)
+    def evaluate_and_act(self, slice_id: int, throughput: float,
+                         baseline: float, prb_allocated: int, latency_ms: float):
+        rule_anomaly = self.anomaly_detector.detect_anomaly(slice_id)
+        features = self.ia_detector.extract_features(slice_id, throughput, prb_allocated, latency_ms)
         ia_anomaly, ia_score = self.ia_detector.predict(features)
 
-        if ia_anomaly and not rule_anomaly:
-            self.security_monitor.anomalies += 1  # évite le double comptage
-
-        if not (rule_anomaly or ia_anomaly):
-            return False, None
-
-        action = self._choose_countermeasure(throughput, baseline)
-        if action != "MONITOR_ONLY":
+        if rule_anomaly or ia_anomaly:
+            self.security_monitor.anomalies += 1
+            action = self._choose_countermeasure(slice_id, throughput, baseline)
             self.security_monitor.apply_countermeasure(slice_id, action)
             self.actions_taken += 1
 
-        self.logger.security_event({
-            "event_type": "AI_ANOMALY_DETECTED",
-            "slice_id": slice_id,
-            "ia_score": round(ia_score, 4),
-            "rule_triggered": rule_anomaly,
-            "ia_triggered": ia_anomaly,
-            "throughput_mbps": throughput,
-            "prb_allocated": prb_allocated,
-            "latency_ms": latency_ms,
-            "action": action,
-            "metric": "ai_anomaly_detection",
-        })
-        return True, action
+            event = {
+                "event_type": "AI_ANOMALY_DETECTED",
+                "slice_id": slice_id,
+                "ia_score": round(ia_score, 4),
+                "rule_triggered": rule_anomaly,
+                "ia_triggered": ia_anomaly,
+                "throughput_mbps": throughput,
+                "prb_allocated": prb_allocated,
+                "latency_ms": latency_ms,
+                "metric": "ai_anomaly_detection"
+            }
+            self.logger.security_event(event)
+            return action
+        return None
 
-    @staticmethod
-    def _choose_countermeasure(throughput: float, baseline: float) -> str:
+    def _choose_countermeasure(self, slice_id: int, throughput: float, baseline: float) -> str:
         drop_pct = (baseline - throughput) / baseline * 100 if baseline > 0 else 0
         if drop_pct > 50:
             return "ISOLATION_BOOST"
-        if drop_pct > 30:
+        elif drop_pct > 30:
             return "RATE_LIMIT"
-        return "MONITOR_ONLY"
+        else:
+            return "MONITOR_ONLY"
 
     def get_metrics(self) -> Dict:
-        return {"ai_actions_taken": self.actions_taken, "metric_name": "autonomous_agent_actions"}
+        return {
+            "ai_actions_taken": self.actions_taken,
+            "metric_name": "autonomous_agent_actions"
+        }
 
 
 # =============================================================================
@@ -446,19 +412,12 @@ def _g(obj, path: str, default=None):
     return obj
 
 
-def _idx(arr, i, default=None):
-    try:
-        return arr[i]
-    except Exception:
-        return default
-
-
 class FlexRICAdapter:
     def __init__(self, ric_module, logger: LoggingManager, extra_argv: List[str]):
         self.ric = ric_module
         self.log = logger
         self.lock = threading.Lock()
-        self.rnti_seen: Dict[str, float] = {}      # rnti -> dernier instant vu (MAC)
+        self.rntis: List[str] = []
         self.last_slice_state: Dict[str, Any] = {}
         self.current_scenario = None
         self.conn = None
@@ -470,40 +429,31 @@ class FlexRICAdapter:
             raise RuntimeError("No E2 node connected to the RIC (start RIC then gNB first)")
         self.node_id = self.conn[0].id
 
-    def live_rntis(self, max_age: float = RNTI_MAX_AGE_S) -> List[str]:
-        now = time.time()
-        with self.lock:
-            return sorted((r for r, t in self.rnti_seen.items() if now - t < max_age),
-                          key=lambda x: int(x, 16))
-
     def subscribe(self):
         ric, adapter = self.ric, self
 
         class MacCb(ric.mac_cb):
             def __init__(self):
                 ric.mac_cb.__init__(self)
-
             def handle(self, ind):
                 try:
-                    now = time.time()
-                    with adapter.lock:
-                        for u in ind.ue_stats:
-                            adapter.rnti_seen[hex(u.rnti)] = now
+                    for u in ind.ue_stats:
+                        r = hex(u.rnti)
+                        with adapter.lock:
+                            if r not in adapter.rntis:
+                                adapter.rntis.append(r)
                 except Exception as e:
                     adapter.log.error("MAC callback error", adapter.current_scenario, e)
 
         class SliceCb(ric.slice_cb):
             def __init__(self):
                 ric.slice_cb.__init__(self)
-
             def handle(self, ind):
                 try:
                     st = adapter.slice_ind_to_dict(ind)
                     with adapter.lock:
-                        changed = st != adapter.last_slice_state
                         adapter.last_slice_state = st
-                    if changed:  # évite 100 lignes/s dans le JSONL
-                        adapter.log.state_observed(st, adapter.current_scenario)
+                    adapter.log.state_observed(st, adapter.current_scenario)
                 except Exception as e:
                     adapter.log.error("SLICE callback error", adapter.current_scenario, e)
 
@@ -516,13 +466,8 @@ class FlexRICAdapter:
     @staticmethod
     def slice_ind_to_dict(ind) -> Dict[str, Any]:
         names = {1: "STATIC", 2: "NVS", 3: "SCN19", 4: "EDF"}
-        n = int(_g(ind, "slice_stats.dl.len_slices", 0) or 0)
-        sl = _g(ind, "slice_stats.dl.slices")
         slices = []
-        for i in range(n):
-            s = _idx(sl, i)
-            if s is None:
-                continue
+        for s in (_g(ind, "slice_stats.dl.slices", []) or []):
             t = _g(s, "params.type")
             d = {"id": _g(s, "id"), "algo": names.get(t, str(t))}
             if t == 1:
@@ -531,16 +476,11 @@ class FlexRICAdapter:
             elif t == 2:
                 d["mbps_rsvd"] = _g(s, "params.u.nvs.u.rate.u1.mbps_required")
             slices.append(d)
-
-        nu = int(_g(ind, "ue_slice_stats.len_ue_slice", 0) or 0)
-        ul = _g(ind, "ue_slice_stats.ues")
-        ues = []
-        for i in range(nu):
-            u = _idx(ul, i)
-            if u is None:
-                continue
-            ues.append({"rnti": hex(_g(u, "rnti", 0)), "dl_id": _g(u, "dl_id")})
-        return {"num_slices": n, "slices": slices, "ues": ues}
+        slices = slices[: int(_g(ind, "slice_stats.dl.len_slices", 0) or 0)]
+        ues = [{"rnti": hex(_g(u, "rnti", 0)), "dl_id": _g(u, "dl_id")}
+               for u in (_g(ind, "ue_slice_stats.ues", []) or [])]
+        return {"num_slices": _g(ind, "slice_stats.dl.len_slices", 0),
+                "slices": slices, "ues": ues}
 
     def _make_slice(self, c: SliceConfig):
         ric = self.ric
@@ -623,40 +563,29 @@ class FlexRICAdapter:
 
 
 # =============================================================================
-# XAPP PRINCIPAL
+# XAPP PRINCIPAL (v4 FINAL avec itérations + sécurité + IA autonome)
 # =============================================================================
 class SliceIsolationXApp:
     def __init__(self, adapter: FlexRICAdapter, logger: LoggingManager,
                  measurement_duration: int, scenarios: List[Scenario],
                  num_iterations: int = DEFAULT_ITERATIONS,
-                 ia_detector: Optional[AnomalyDetectorAI] = None,
-                 client_ns: str = "",
-                 train_iterations: int = DEFAULT_TRAIN_ITERATIONS,
-                 forced_rntis: Optional[List[str]] = None,
-                 require_state_match: bool = False):
+                 ia_detector: AnomalyDetectorAI = None):
         self.a = adapter
         self.log = logger
         self.duration = measurement_duration
         self.num_iterations = num_iterations
         self.scenarios = scenarios
-        self.client_ns = client_ns
-        self.train_iterations = train_iterations
-        self.forced_rntis = forced_rntis or []
-        self.require_state_match = require_state_match
         self.results: List[ScenarioResult] = []
         self.running = False
         self.created: List[int] = []
         self.sc: Optional[Scenario] = None
-        self.ue_ips: Dict[str, str] = {}
-        self.rntis: List[str] = []
-        self.training_baselines: Dict[int, float] = {}
-        self.training_latency: Optional[float] = None
-        self._iperf_has_connect_timeout: Optional[bool] = None
         self.security_monitor = SecurityMonitor(logger)
+        self.anomaly_detector = self.security_monitor
         self.ia_detector = ia_detector if ia_detector else AnomalyDetectorAI(logger)
-        self.autonomous_agent = AutonomousAgent(logger, self.security_monitor, self, self.ia_detector)
+        self.autonomous_agent = AutonomousAgent(logger, self.security_monitor,
+                                                self.anomaly_detector, self,
+                                                self.ia_detector)
 
-    # ---------- commandes E2 ----------
     def _do(self, op: SliceOperation, payload: Dict, msg) -> bool:
         self.log.command_sent(op, payload, self.sc)
         t0 = time.time()
@@ -683,9 +612,11 @@ class SliceIsolationXApp:
     def slice_reset(self):
         return self._do(SliceOperation.RESET, {"algorithm": "NONE"}, self.a.build_reset())
 
-    # ---------- vérification d'état ----------
-    @staticmethod
-    def _compute_mismatches(configs, assoc: Dict[str, int], obs: Dict[str, Any]) -> List[str]:
+    def verify_state(self, configs, assoc: Dict[str, int]) -> bool:
+        obs = self.a.snapshot()
+        exp = {"num_slices": len(configs),
+               "slices": [c.to_dict() for c in configs],
+               "assoc": assoc}
         mism = []
         if obs.get("num_slices") != len(configs):
             mism.append(f"num_slices expected {len(configs)} got {obs.get('num_slices')}")
@@ -704,301 +635,100 @@ class SliceIsolationXApp:
         for r, sid in assoc.items():
             if obs_assoc.get(r) != sid:
                 mism.append(f"UE {r} expected slice {sid} got {obs_assoc.get(r)}")
-        return mism
-
-    def verify_state(self, configs, assoc: Dict[str, int]) -> bool:
-        """Réessaie jusqu'à VERIFY_TIMEOUT_S pour laisser arriver une indication à jour."""
-        t0 = time.time()
-        while True:
-            obs = self.a.snapshot()
-            mism = self._compute_mismatches(configs, assoc, obs)
-            if not mism or time.time() - t0 > VERIFY_TIMEOUT_S:
-                break
-            time.sleep(1.0)
-        exp = {"num_slices": len(configs),
-               "slices": [c.to_dict() for c in configs],
-               "assoc": assoc}
         match = not mism
         self.log.state_verified(match, exp, obs, mism, self.sc)
         return match
 
-    # ---------- découverte des UE ----------
     def wait_for_ues(self, n=2, timeout=30.0) -> List[str]:
-        """RNTI forcés (--rntis) ou RNTI VIVANTS (vus dans les rapports MAC < RNTI_MAX_AGE_S)."""
-        if self.forced_rntis:
-            if len(self.forced_rntis) < n:
-                raise RuntimeError(f"--rntis: {n} valeurs requises, {len(self.forced_rntis)} fournies")
-            return self.forced_rntis[:n]
         t0 = time.time()
-        live: List[str] = []
         while time.time() - t0 < timeout:
-            live = self.a.live_rntis()
-            if len(live) >= n:
-                if len(live) > n:
-                    self.log.warning(f"{len(live)} RNTI actifs ({live}) : ambiguïté, les {n} premiers "
-                                     f"sont pris. Utilisez --rntis pour forcer les bons.", self.sc)
-                return live[:n]
+            with self.a.lock:
+                if len(self.a.rntis) >= n:
+                    return sorted(self.a.rntis, key=lambda x: int(x, 16))
             time.sleep(0.5)
-        raise RuntimeError(f"Seulement {len(live)} RNTI actif(s) dans les rapports MAC (besoin de {n}). "
-                           f"Les UE sont-ils attachés et génèrent-ils du trafic ?")
-
-    # ---------- réseau / mesures ----------
-    def _ns_prefix(self, ns: str) -> List[str]:
-        return ["sudo", "-n", "ip", "netns", "exec", ns] if ns else []
+        raise RuntimeError(f"Only {len(self.a.rntis)} UE RNTI(s) seen in MAC reports (need {n})")
 
     def _discover_ue_ips(self) -> Dict[str, str]:
-        """Découvre l'IP de chaque UE (première adresse IPv4 non-loopback du namespace)."""
+        """Découvre automatiquement les IP des UEs via network namespaces."""
         ue_ips = {}
-        for ue_name in UE_NAMESPACES:
+        for ue_name in ["ue1", "ue2"]:
             try:
                 result = subprocess.run(
-                    self._ns_prefix(ue_name) + ["ip", "-4", "-o", "addr", "show"],
-                    capture_output=True, text=True, timeout=5)
-                ip = None
-                for m in re.finditer(r"inet (\d+\.\d+\.\d+\.\d+)", result.stdout):
-                    if not m.group(1).startswith("127."):
-                        ip = m.group(1)
-                        break
-                if ip:
-                    ue_ips[ue_name] = ip
-                    self.log.info(f"UE {ue_name} IP détectée: {ip}")
+                    ["sudo", "ip", "netns", "exec", ue_name, "ip", "addr", "show", "oaitun_ue1"],
+                    capture_output=True, text=True, timeout=5
+                )
+                match = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", result.stdout)
+                if match:
+                    ue_ips[ue_name] = match.group(1)
+                    self.log.info(f"UE {ue_name} IP détectée: {ue_ips[ue_name]}")
                 else:
-                    self.log.warning(f"Impossible de trouver l'IP pour {ue_name}: {result.stderr.strip()}")
+                    self.log.warning(f"Impossible de trouver l'IP pour {ue_name}")
             except Exception as e:
                 self.log.warning(f"Erreur détection IP {ue_name}: {e}")
         return ue_ips
 
-    def _measure_latency(self, ip: str, count: int = 3) -> Optional[float]:
-        """Latence moyenne (ms) via ping depuis l'hôte / client_ns ; None si échec."""
-        try:
-            r = subprocess.run(
-                self._ns_prefix(self.client_ns) + ["ping", "-c", str(count), "-W", "2", ip],
-                capture_output=True, text=True, timeout=count * 3 + 5)
-            m = re.search(r"= [\d.]+/([\d.]+)/", r.stdout)
-            if m:
-                return float(m.group(1))
-        except Exception as e:
-            self.log.warning(f"ping {ip} échoué: {e}", self.sc)
-        return None
-
-    def _preflight(self) -> None:
-        """Vérifie la connectivité vers chaque UE AVANT de créer des tranches."""
-        bad = []
-        for ns in UE_NAMESPACES:
-            ip = self.ue_ips.get(ns)
-            if not ip:
-                bad.append(f"{ns}: IP introuvable")
-                continue
-            lat = self._measure_latency(ip, count=2)
-            if lat is None:
-                bad.append(f"{ns} ({ip}): ping sans réponse")
-            else:
-                self.log.info(f"Pré-test OK: {ns} ({ip}) latence {lat:.1f} ms", self.sc)
-        if bad:
-            raise RuntimeError(
-                "Pré-test de connectivité échoué (aucune tranche créée) : " + "; ".join(bad) +
-                ". Vérifiez le routage hôte->UE (ip route | grep 10.45), le core, et "
-                "que les UE sont attachés. Le problème ne vient PAS du slicing.")
-
-    def _iperf_supports_connect_timeout(self) -> bool:
-        if self._iperf_has_connect_timeout is None:
-            try:
-                r = subprocess.run(["iperf3", "--help"], capture_output=True, text=True, timeout=5)
-                self._iperf_has_connect_timeout = "--connect-timeout" in (r.stdout + r.stderr)
-            except Exception:
-                self._iperf_has_connect_timeout = False
-        return self._iperf_has_connect_timeout
-
-    @staticmethod
-    def _pkill_iperf_servers():
-        """Tue les serveurs iperf3 orphelins (le [i] évite que pkill se tue lui-même)."""
-        try:
-            subprocess.run(["sudo", "-n", "pkill", "-f", "[i]perf3 -s -1 -p 520"],
-                           capture_output=True, timeout=5)
-        except Exception:
-            pass
-
-    @staticmethod
-    def _stop_proc(p: subprocess.Popen):
-        if p.poll() is None:
-            try:
-                p.terminate()          # sudo relaie le signal à son enfant
-                p.wait(timeout=5)
-            except Exception:
-                try:
-                    p.kill()
-                except Exception:
-                    pass
-
-    def _collect_measurements(self, configs) -> Dict[int, Dict[str, Any]]:
-        """
-        Mesure par tranche (latence puis débit iperf3 en parallèle).
-        Retour par slice_id : {"throughput": float|None, "latency": float|None,
-                               "prb": float, "reason": str}
-        throughput None = mesure INVALIDE (jamais interprétée comme une attaque).
-        """
-        if not self.ue_ips:
+    def _collect_throughputs(self, configs) -> Dict[int, float]:
+        """Mesure automatiquement le débit de chaque tranche via iperf3."""
+        throughputs = {}
+        if not hasattr(self, 'ue_ips') or not self.ue_ips:
             self.ue_ips = self._discover_ue_ips()
 
-        out: Dict[int, Dict[str, Any]] = {
-            c.slice_id: {"throughput": None, "latency": None,
-                         "prb": float(c.prb_allocated()), "reason": ""}
-            for c in configs
-        }
-        servers, clients = {}, {}
+        for c in configs:
+            slice_id = c.slice_id
+            tp = self._run_iperf3_measurement()
+            if tp is not None:
+                throughputs[slice_id] = tp
+            else:
+                throughputs[slice_id] = 0.0
+        return throughputs
+
+    def _run_iperf3_measurement(self) -> Optional[float]:
+        """Lance iperf3 et retourne le débit en Mbit/s."""
         try:
-            # 1) Latence + test de joignabilité (sert aussi de test post-ASSOC)
-            reachable = {}
-            for i, c in enumerate(configs):
-                ns = UE_NAMESPACES[i]
-                ip = self.ue_ips.get(ns)
-                if not ip:
-                    out[c.slice_id]["reason"] = f"IP inconnue pour {ns}"
-                    continue
-                lat = self._measure_latency(ip)
-                if lat is None:
-                    out[c.slice_id]["reason"] = (f"UE {ns} ({ip}) injoignable après configuration des "
-                                                 f"tranches (RNTI probablement incorrects)")
-                    self.log.error(out[c.slice_id]["reason"], self.sc)
-                    continue
-                out[c.slice_id]["latency"] = lat
-                reachable[c.slice_id] = (i, ns, ip)
-
-            # 2) Serveurs iperf3 (uniquement UE joignables)
-            for sid, (i, ns, ip) in reachable.items():
-                servers[sid] = subprocess.Popen(
-                    self._ns_prefix(ns) + ["iperf3", "-s", "-1", "-p", str(IPERF_BASE_PORT + i)],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if servers:
-                time.sleep(2)
-
-            # 3) Clients en parallèle
-            for sid, (i, ns, ip) in reachable.items():
-                cmd = ["iperf3", "-c", ip, "-p", str(IPERF_BASE_PORT + i),
-                       "-t", str(self.duration), "-J"]
-                if self._iperf_supports_connect_timeout():
-                    cmd += ["--connect-timeout", "5000"]
-                clients[sid] = subprocess.Popen(
-                    self._ns_prefix(self.client_ns) + cmd,
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-
-            for sid, p in clients.items():
-                try:
-                    stdout, stderr = p.communicate(timeout=self.duration + IPERF_CLIENT_MARGIN_S)
-                    data = json.loads(stdout)
-                    if "error" in data:
-                        raise RuntimeError(data["error"])
-                    end = data["end"]
-                    bps = (end.get("sum_received") or end.get("sum_sent"))["bits_per_second"]
-                    out[sid]["throughput"] = round(bps / 1e6, 2)
-                except Exception as e:
-                    self._stop_proc(p)
-                    out[sid]["reason"] = f"iperf3 échoué: {e}"
-                    self.log.error(f"iperf3 tranche {sid} échoué: {e}", self.sc)
-        finally:
-            for p in list(servers.values()) + list(clients.values()):
-                self._stop_proc(p)
-            self._pkill_iperf_servers()
-        return out
-
-    # ---------- préparation / application des tranches ----------
-    def _prepare_ues(self) -> List[str]:
-        """RNTI vivants + IP + pré-test de connectivité. Appelée une fois."""
-        self.rntis = self.wait_for_ues(2)
-        self.ue_ips = self._discover_ue_ips()
-        for i, r in enumerate(self.rntis):
-            ns = UE_NAMESPACES[i]
-            self.log.ue_discovered(UEInfo(r, ip=self.ue_ips.get(ns, ""), namespace=ns), self.sc)
-        self._preflight()
-        return self.rntis
-
-    def _apply_slices(self, configs, rntis, assoc: Dict[str, int]) -> bool:
-        """ADD + ASSOC + attente + vérification. Retourne True si l'état observé correspond."""
-        if not self.slice_add(configs):
-            raise RuntimeError("ADD failed (no CONTROL ACK / error)")
-        self.created = [c.slice_id for c in configs]
-        time.sleep(0.5)
-
-        pairs = [(rntis[i], configs[i].slice_id) for i in range(2)]
-        if not self.slice_assoc(pairs):
-            raise RuntimeError("ASSOC failed")
-        for r, sid in pairs:
-            assoc[r] = sid
-            self.log.ue_associated(r, sid, self.sc)
-
-        time.sleep(SETTLE_AFTER_CONTROL_S)
-        return self.verify_state(configs, assoc)
-
-    # ---------- entraînement IA ----------
-    def _ask_float(self, prompt: str) -> float:
-        while True:
-            raw = input(prompt).strip().replace(",", ".")
-            if not raw:
-                print("    Valeur obligatoire (pas de valeur par défaut).")
-                continue
+            proc_server = subprocess.Popen(
+                ["sudo", "ip", "netns", "exec", "ue1", "iperf3", "-s"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            )
+            time.sleep(2)
+            result = subprocess.run(
+                ["sudo", "ip", "netns", "exec", "ue2", "iperf3", "-c", "10.45.0.173", "-t", "10"],
+                capture_output=True, text=True, timeout=35
+            )
+            proc_server.terminate()
             try:
-                return float(raw)
-            except ValueError:
-                print("    Valeur invalide, entrez un nombre.")
+                proc_server.wait(timeout=5)
+            except:
+                proc_server.kill()
 
-    def _samples_to_features(self, samples: List[Tuple[int, float, float]]) -> List[List[float]]:
-        """samples = [(slice_id, débit, latence)] -> baselines (médiane) + features."""
-        per_slice: Dict[int, List[float]] = {}
-        for sid, tp, _ in samples:
-            per_slice.setdefault(sid, []).append(tp)
-        self.training_baselines = {sid: statistics.median(v) for sid, v in per_slice.items()}
-        self.training_latency = statistics.median([lat for _, _, lat in samples])
-        self.log.info(f"Baselines (médiane) issues de l'entraînement: {self.training_baselines}; "
-                      f"latence de repli: {self.training_latency} ms")
-        return [self.ia_detector.extract_features(tp, self.training_baselines[sid], lat)
-                for sid, tp, lat in samples]
-
-    def train_manual(self, configs) -> bool:
-        samples: List[Tuple[int, float, float]] = []
-        n = self.train_iterations
-        print("\n=== PHASE D'ENTRAÎNEMENT IA MANUELLE (trafic normal, sans attaque) ===")
-        for i in range(n):
-            print(f"\nItération d'entraînement {i+1}/{n} :")
-            for c in configs:
-                tp = self._ask_float(f"    Débit tranche {c.slice_id} ({c.label}) en Mbit/s: ")
-                lat = self._ask_float(f"    Latence tranche {c.slice_id} (ms): ")
-                samples.append((c.slice_id, tp, lat))
-        return self.ia_detector.train(self._samples_to_features(samples))
-
-    def train_auto(self, configs) -> bool:
-        """Entraînement avec de vraies mesures : tranches appliquées, aucune attaque."""
-        self.sc = None
-        n = self.train_iterations
-        print(f"\n=== ENTRAÎNEMENT IA AUTOMATIQUE ({n} itérations x {self.duration}s, sans attaque) ===")
-        samples: List[Tuple[int, float, float]] = []
-        assoc: Dict[str, int] = {}
-        try:
-            rntis = self._prepare_ues()
-            for it in range(1, n + 1):
-                self.log.info(f"Entraînement {it}/{n}")
-                self._apply_slices(configs, rntis, assoc)   # l'état n'est pas bloquant ici
-                meas = self._collect_measurements(configs)
-                for sid, m in meas.items():
-                    if m["throughput"] is None or m["latency"] is None or m["throughput"] <= 0:
-                        self.log.warning(f"Échantillon d'entraînement ignoré (tranche {sid}): "
-                                         f"{m['reason'] or 'débit nul'}")
-                        continue
-                    samples.append((sid, m["throughput"], m["latency"]))
-                self._cleanup()
+            match = re.search(r"(\d+\.?\d*)\s+Mbits/sec\s*receiver", result.stdout)
+            if match:
+                return float(match.group(1))
+            match = re.search(r"(\d+\.?\d*)\s+Mbits/sec\s*sender", result.stdout)
+            if match:
+                return float(match.group(1))
         except Exception as e:
-            self.log.error(f"Entraînement automatique interrompu: {e}", None, e)
-            self._cleanup()
-        if len(samples) < MIN_TRAIN_SAMPLES:
-            self.log.error(f"Entraînement impossible: {len(samples)} échantillons valides "
-                           f"(minimum {MIN_TRAIN_SAMPLES})")
-            return False
-        return self.ia_detector.train(self._samples_to_features(samples))
+            self.log.error(f"iperf3 measurement failed: {e}", None)
+        return None
 
-    def apply_training_baselines(self):
-        for sid, b in self.training_baselines.items():
-            self.security_monitor.set_baseline(sid, b)
+    def _collect_training_features(self, configs) -> List[List[float]]:
+        """Collecte les données d'entraînement pour l'IA (trafic normal)."""
+        features = []
+        print("\n=== PHASE D'ENTRAÎNEMENT IA (trafic normal, sans attaque) ===")
+        for i in range(5):
+            print(f"\nItération d'entraînement {i+1}/5 :")
+            print("  Mesurez le débit de chaque tranche sans attaque active.")
+            for c in configs:
+                while True:
+                    try:
+                        tp = float(input(f"    Débit tranche {c.slice_id} ({c.label}) en Mbit/s: ") or "14.0")
+                        prb = float(input(f"    PRB alloués tranche {c.slice_id}: ") or "7.0")
+                        lat = float(input(f"    Latence tranche {c.slice_id} (ms): ") or "10.0")
+                        features.append(self.ia_detector.extract_features(c.slice_id, tp, int(prb), lat))
+                        break
+                    except ValueError:
+                        print("    Valeur invalide, entrez un nombre.")
+        return features
 
-    # ---------- nettoyage ----------
     def _cleanup(self):
         try:
             if self.created:
@@ -1009,7 +739,6 @@ class SliceIsolationXApp:
         except Exception as e:
             self.log.error("Cleanup failed", self.sc, e)
 
-    # ---------- scénario ----------
     def run_scenario(self, scenario: Scenario) -> ScenarioResult:
         self.sc = scenario
         self.a.current_scenario = scenario
@@ -1023,58 +752,64 @@ class SliceIsolationXApp:
         all_throughputs: Dict[int, List[float]] = {c.slice_id: [] for c in configs}
 
         try:
-            rntis = self._prepare_ues()
+            rntis = self.wait_for_ues(2)
+            for r in rntis:
+                self.log.ue_discovered(UEInfo(r), scenario)
 
             for it in range(1, self.num_iterations + 1):
                 self.log.info(f"=== Itération {it}/{self.num_iterations} - {scenario.value} ===", scenario)
 
-                verified = self._apply_slices(configs, rntis, assoc)
-                if not verified:
-                    self.log.warning("État des tranches observé != attendu "
-                                     "(lecture SLICE_STATS ou RNTI incorrects ?)", scenario)
-                    if self.require_state_match:
-                        iteration_results.append(IterationResult(
-                            it, {}, False, False, valid=False, note="state mismatch"))
-                        self._cleanup()
-                        continue
+                if not self.slice_add(configs):
+                    raise RuntimeError("ADD failed (no CONTROL ACK / error)")
+                self.created = [c.slice_id for c in configs]
+                time.sleep(0.5)
 
-                self.log.info(f"Mesure iperf3 automatique ({self.duration}s, tranches en parallèle)", scenario)
-                meas = self._collect_measurements(configs)
-                throughputs = {sid: m["throughput"] for sid, m in meas.items()}
+                pairs = [(rntis[i], configs[i].slice_id) for i in range(2)]
+                if not self.slice_assoc(pairs):
+                    raise RuntimeError("ASSOC failed")
+                for r, sid in pairs:
+                    assoc[r] = sid
+                    self.log.ue_associated(r, sid, scenario)
+
+                time.sleep(SETTLE_AFTER_CONTROL_S)
+                verified = self.verify_state(configs, assoc)
+
+                self.log.info(">>> START IPERF3 NOW (config active pour "
+                              f"{self.duration}s) <<<", scenario)
+                self.log.info(f"  server: sudo ip netns exec ue1 iperf3 -s", scenario)
+                self.log.info(f"  client: sudo ip netns exec ue2 iperf3 -c {UE1_IP} -t {self.duration}", scenario)
+                time.sleep(self.duration)
+
+                throughputs = self._collect_throughputs(configs)
+                for cid, tp in throughputs.items():
+                    all_throughputs[cid].append(tp)
 
                 anomaly_this_iter = False
                 countermeasure_this_iter = False
-                invalid = []
-                for sid, m in meas.items():
-                    tp = m["throughput"]
-                    if tp is None:
-                        invalid.append(f"tranche {sid}: {m['reason'] or 'mesure invalide'}")
-                        continue
-                    all_throughputs[sid].append(tp)
-                    lat = m["latency"]
-                    if lat is None:
-                        lat = self.training_latency if self.training_latency is not None else 10.0
-                        self.log.warning(f"Latence non mesurée tranche {sid}, repli {lat} ms", scenario)
-                    if sid not in self.security_monitor.baselines:
-                        self.security_monitor.set_baseline(sid, tp)
-                    self.security_monitor.update(sid, tp)
-                    anomaly, action = self.autonomous_agent.evaluate_and_act(
-                        sid, tp, self.security_monitor.baselines[sid], int(m["prb"]), lat)
-                    if anomaly:
+                for cid, tp in throughputs.items():
+                    self.security_monitor.update(cid, tp)
+                    if it == 1:
+                        self.security_monitor.set_baseline(cid, tp)
+                    if self.security_monitor.detect_anomaly(cid):
                         anomaly_this_iter = True
-                    if action and action != "MONITOR_ONLY":
+                        self.security_monitor.apply_countermeasure(cid)
+                        countermeasure_this_iter = True
+                    self.anomaly_detector.update(cid, tp)
+                    ai_action = self.autonomous_agent.evaluate_and_act(
+                        cid, tp,
+                        self.security_monitor.baselines.get(cid, tp),
+                        7,
+                        10.0
+                    )
+                    if ai_action:
                         countermeasure_this_iter = True
 
-                if invalid:
-                    self.log.warning("Mesures invalides ignorées (pas des attaques): " + "; ".join(invalid),
-                                     scenario)
                 iteration_results.append(IterationResult(
                     iteration=it,
                     slice_throughputs=throughputs,
                     anomaly_detected=anomaly_this_iter,
-                    countermeasure_applied=countermeasure_this_iter,
-                    valid=not invalid,
-                    note="; ".join(invalid)))
+                    countermeasure_applied=countermeasure_this_iter
+                ))
 
                 self._cleanup()
 
@@ -1083,16 +818,16 @@ class SliceIsolationXApp:
             self.log.error(f"Scenario {scenario.value} failed: {e}", scenario, e)
             self._cleanup()
 
-        avg_tps, std_tps = {}, {}
-        for cid, vals in all_throughputs.items():
+        avg_tps = {}
+        std_tps = {}
+        for cid in all_throughputs:
+            vals = all_throughputs[cid]
             if vals:
                 avg_tps[cid] = round(sum(vals) / len(vals), 2)
                 std_tps[cid] = round(statistics.stdev(vals), 2) if len(vals) > 1 else 0.0
 
         smetrics = self.security_monitor.get_metrics()
         smetrics.update(self.autonomous_agent.get_metrics())
-        smetrics["valid_iterations"] = sum(1 for r in iteration_results if r.valid)
-        smetrics["total_iterations"] = len(iteration_results)
 
         res = ScenarioResult(
             scenario=scenario,
@@ -1109,13 +844,14 @@ class SliceIsolationXApp:
             iteration_results=iteration_results,
             avg_throughputs=avg_tps,
             std_throughputs=std_tps,
-            security_metrics=smetrics)
+            security_metrics=smetrics
+        )
         self.results.append(res)
         return res
 
     def run_all(self):
         self.running = True
-        self.log.info("=" * 50 + " SLICE ISOLATION EXPERIMENTS (v6 IA) " + "=" * 50)
+        self.log.info("=" * 50 + " SLICE ISOLATION EXPERIMENTS (v4 IA) " + "=" * 50)
         for i, sc in enumerate(self.scenarios):
             if not self.running:
                 break
@@ -1126,7 +862,7 @@ class SliceIsolationXApp:
         self.summary()
 
     def summary(self):
-        self.log.info("=" * 30 + " SUMMARY (v6 IA) " + "=" * 30)
+        self.log.info("=" * 30 + " SUMMARY (v4 IA) " + "=" * 30)
         for r in self.results:
             st = "SUCCESS" if r.success else "FAILED"
             v = {True: "state matches", False: "state MISMATCH (see STATE_VERIFIED)",
@@ -1136,7 +872,7 @@ class SliceIsolationXApp:
                 self.log.info(f"    error: {r.error_message}")
             self.log.info(f"    slices: {[f'{c.slice_id}({c.label})' for c in r.slice_configs]}")
             self.log.info(f"    UE associations: {r.ue_associations}")
-            self.log.info(f"    Débit moyen par tranche (Mbit/s, mesures valides): {r.avg_throughputs}")
+            self.log.info(f"    Débit moyen par tranche (Mbit/s): {r.avg_throughputs}")
             self.log.info(f"    Écart-type (Mbit/s): {r.std_throughputs}")
             self.log.info(f"    Sécurité + IA: {r.security_metrics}")
         self.log.info(f"Logs: {self.log.log_dir}")
@@ -1172,34 +908,13 @@ def probe(ric):
         print("  ", n)
 
 
-def _parse_rntis(values: List[str]) -> List[str]:
-    out = []
-    for v in values:
-        try:
-            out.append(hex(int(v, 16)))
-        except ValueError:
-            raise SystemExit(f"--rntis: valeur invalide '{v}' (attendu hexadécimal, ex: 0x4a2f)")
-    return out
-
-
 def main():
     ap = argparse.ArgumentParser(description="Slice Isolation xApp")
     ap.add_argument("--duration", type=int, default=DEFAULT_MEASUREMENT_DURATION)
     ap.add_argument("--iterations", type=int, default=DEFAULT_ITERATIONS,
                     help="Nombre d'itérations par scénario (moyenne des débits)")
-    ap.add_argument("--train-iterations", type=int, default=DEFAULT_TRAIN_ITERATIONS,
-                    help="Nombre d'itérations de la phase d'entraînement IA "
-                         "(2 échantillons par itération)")
-    ap.add_argument("--train-mode", choices=["auto", "manual"], default="auto",
-                    help="auto: mesures réelles automatiques; manual: saisie au clavier")
     ap.add_argument("--scenarios", nargs="+", choices=[s.value for s in Scenario],
                     default=[s.value for s in Scenario])
-    ap.add_argument("--client-ns", default="",
-                    help="Namespace d'où lancer les clients iperf3/ping (défaut: hôte)")
-    ap.add_argument("--rntis", nargs=2, metavar=("RNTI_UE1", "RNTI_UE2"), default=None,
-                    help="Force les RNTI de ue1 et ue2 (hexadécimal), ex: --rntis 0x4a2f 0x4a30")
-    ap.add_argument("--require-state-match", action="store_true",
-                    help="Ignore l'itération si l'état des tranches observé ne correspond pas")
     ap.add_argument("--log-dir", default="/tmp/xapp_logs")
     ap.add_argument("--probe", action="store_true", help="check SDK names and exit")
     args, rest = ap.parse_known_args()
@@ -1209,47 +924,35 @@ def main():
         probe(ric)
         return
 
-    if not SKLEARN_AVAILABLE:
-        raise SystemExit("FATAL: scikit-learn/numpy non installés. pip install scikit-learn numpy")
-
     logger = LoggingManager(args.log_dir)
     adapter = FlexRICAdapter(ric, logger, [sys.argv[0]] + rest)
-    logger.info(f"E2 node connected (id={adapter.node_id}); scenarios={args.scenarios}; "
-                f"iterations={args.iterations}")
+    logger.info(f"E2 node connected (id={adapter.node_id}); scenarios={args.scenarios}; iterations={args.iterations}")
     adapter.subscribe()
     time.sleep(2)
 
+    print("\n" + "="*60)
+    print("PHASE D'ENTRAÎNEMENT IA (Isolation Forest)")
+    print("Mesurez le trafic NORMAL (sans attaque) pour chaque tranche")
+    print("="*60 + "\n")
+    
     xapp = SliceIsolationXApp(adapter, logger, args.duration,
                               [Scenario(s) for s in args.scenarios],
-                              num_iterations=args.iterations,
-                              client_ns=args.client_ns,
-                              train_iterations=args.train_iterations,
-                              forced_rntis=_parse_rntis(args.rntis) if args.rntis else None,
-                              require_state_match=args.require_state_match)
-
-    print("\n" + "=" * 60)
-    print("PHASE D'ENTRAÎNEMENT IA (Isolation Forest)")
-    print(f"Mode: {args.train_mode} - trafic NORMAL (sans attaque)")
-    print("=" * 60 + "\n")
-
+                              num_iterations=args.iterations)
+    
+    configs = get_scenario_configs(Scenario(args.scenarios[0]) if args.scenarios else Scenario.STATIC_BALANCED)
+    training_features = xapp._collect_training_features(configs)
+    xapp.ia_detector.train(training_features)
+    
+    print("\n" + "="*60)
+    print("FIN DE L'ENTRAÎNEMENT IA - Début des expériences")
+    print("="*60 + "\n")
+    
     try:
-        configs = get_scenario_configs(Scenario(args.scenarios[0]))
-        trained = (xapp.train_auto(configs) if args.train_mode == "auto"
-                   else xapp.train_manual(configs))
-        if not trained:
-            logger.error("IA non entraînée: seule la détection par règle sera active")
-        xapp.apply_training_baselines()
-
-        print("\n" + "=" * 60)
-        print("FIN DE L'ENTRAÎNEMENT IA - Début des expériences")
-        print("=" * 60 + "\n")
-
         xapp.run_all()
     except KeyboardInterrupt:
         logger.info("Interrupted: cleaning up")
         xapp.running = False
         xapp._cleanup()
-        xapp._pkill_iperf_servers()
     finally:
         adapter.shutdown()
 
