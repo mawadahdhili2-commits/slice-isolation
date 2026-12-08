@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-xApp Slice Isolation - Phase 2 (v4 FINAL, avec IA intégrée et sécurité complète)
+xApp Slice Isolation - Phase 2 (v4 FINAL, intégration complète)
 ===========================================================================
 
 Fonctionnalités :
@@ -255,7 +255,7 @@ class LoggingManager:
 # =============================================================================
 # SÉCURITÉ PAR TRANCHE + IA
 # =============================================================================
-class SecurityMonitor:
+class SecurityManager:
     def __init__(self, logger: LoggingManager):
         self.logger = logger
         self.baselines: Dict[int, float] = {}
