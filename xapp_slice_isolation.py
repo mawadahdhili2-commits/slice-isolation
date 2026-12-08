@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-xApp Slice Isolation - Phase 2 (v4 FINAL, avec sécurité + sécurité intégrée)
+xApp Slice Isolation - Phase 2 (v4 FINAL avec IA intégrée)
 ===========================================================================
 
 Nouveautés v4 FINAL :
@@ -355,29 +355,47 @@ class AutonomousAgent:
         self.xapp = xapp
         self.actions_taken = 0
 
-    def detect_anomaly(self, slice_id: int, throughput: float,
-                       baseline: float) -> bool:
-        """Détecte une anomalie via la règle de seuil."""
-        return self.security_monitor.detect_anomaly(slice_id)
+    def evaluate_and_act(self, slice_id: int, throughput: float,
+                         baseline: float, prb_allocated: int, latency_ms: float):
+        rule_anomaly = self.anomaly_detector.detect_anomaly(slice_id)
+        features = self.ia_detector.extract_features(slice_id, throughput, prb_allocated, latency_ms)
+        ia_anomaly, ia_score = self.ia_detector.predict(features)
 
-    def apply_countermeasure(self, slice_id: int, throughput: float,
-                             baseline: float) -> str:
+        if rule_anomaly or ia_anomaly:
+            self.security_monitor.anomalies += 1
+            action = self._choose_countermeasure(slice_id, throughput, baseline)
+            self.security_monitor.apply_countermeasure(slice_id, action)
+            self.actions_taken += 1
+
+            event = {
+                "event_type": "AI_ANOMALY_DETECTED",
+                "slice_id": slice_id,
+                "ia_score": round(ia_score, 4),
+                "rule_triggered": rule_anomaly,
+                "ia_triggered": ia_anomaly,
+                "throughput_mbps": throughput,
+                "prb_allocated": prb_allocated,
+                "latency_ms": latency_ms,
+                "metric": "ai_anomaly_detection"
+            }
+            self.logger.security_event(event)
+            return action
+        return None
+
+    def _choose_countermeasure(self, slice_id: int, throughput: float, baseline: float) -> str:
         drop_pct = (baseline - throughput) / baseline * 100 if baseline > 0 else 0
         if drop_pct > 50:
-            action = "ISOLATION_BOOST"
+            return "ISOLATION_BOOST"
         elif drop_pct > 30:
-            action = "RATE_LIMIT"
+            return "RATE_LIMIT"
         else:
-            action = "MONITOR_ONLY"
-        self.security_monitor.apply_countermeasure(slice_id, action)
-        self.actions_taken += 1
-        self.logger.security_event({
-            "event_type": "COUNTERMEASURE_APPLIED",
-            "slice_id": slice_id,
-            "action": action,
-            "metric": "security_response_count"
-        })
-        return action
+            return "MONITOR_ONLY"
+
+    def get_metrics(self) -> Dict:
+        return {
+            "ai_actions_taken": self.actions_taken,
+            "metric_name": "autonomous_agent_actions"
+        }
 
 
 # =============================================================================
@@ -462,7 +480,7 @@ class FlexRICAdapter:
         return {"num_slices": _g(ind, "slice_stats.dl.len_slices", 0),
                 "slices": slices, "ues": ues}
 
-    def _make_slice(self, config: SliceConfig):
+    def _make_slice(self, c: SliceConfig):
         ric = self.ric
         s = ric.fr_slice_t()
         s.id = c.slice_id
@@ -494,7 +512,7 @@ class FlexRICAdapter:
         dl.sched_name = UE_SCHED
         dl.len_sched_name = len(UE_SCHED)
         arr = ric.slice_array(len(configs))
-        for i, config in enumerate(configs):
+        for i, c in enumerate(configs):
             arr[i] = self._make_slice(c)
         dl.slices = arr
         return msg
@@ -519,7 +537,7 @@ class FlexRICAdapter:
         msg.type = ric.SLICE_CTRL_SM_V0_DEL
         msg.u.del_slice.len_dl = len(slice_ids)
         arr = ric.del_dl_array(len(slice_ids))
-        for i, slice_id in enumerate(slice_ids):
+        for i, sid in enumerate(slice_ids):
             arr[i] = sid
         msg.u.del_slice.dl = arr
         return msg
@@ -592,8 +610,7 @@ class SliceIsolationXApp:
     def slice_reset(self):
         return self._do(SliceOperation.RESET, {"algorithm": "NONE"}, self.a.build_reset())
 
-    def verify_state(self, configs: List[SliceConfig],
-                     assoc: Dict[str, int]) -> bool:
+    def verify_state(self, configs: List[SliceConfig], assoc: Dict[str, int]) -> bool:
         obs = self.a.snapshot()
         exp = {"num_slices": len(configs),
                "slices": [c.to_dict() for c in configs],
