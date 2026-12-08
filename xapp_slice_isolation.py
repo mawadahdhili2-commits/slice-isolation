@@ -3,13 +3,13 @@
 xApp Slice Isolation - Phase 2 (v4 FINAL avec IA intégrée)
 ===========================================================================
 
-Architecture :
-1. Connexion au Near-RT RIC FlexRIC via E2
-2. Découverte automatique des UEs (RNTI + IP via network namespaces)
-3. Création et association de slices STATIC / NVS-RATE
-4. Mesure automatique du débit via iperf3
-5. Détection d'anomalie par Isolation Forest (scikit-learn, non supervisé)
-6. Agent autonome : contre-mesure ISOLATION_BOOST ou RATE_LIMIT
+Nouveautés v4 FINAL :
+- Connexion au Near-RT RIC FlexRIC via E2
+- Découverte automatique des UEs (RNTI + IP via network namespaces)
+- Création et association de slices STATIC / NVS-RATE
+- Mesure automatique du débit via iperf3 (subprocess)
+- Détection d'anomalie par Isolation Forest (scikit-learn, non supervisé)
+- Agent autonome : contre-mesure ISOLATION_BOOST ou RATE_LIMIT
 - Itérations multiples avec moyenne des débits et écart-type
 - Logging JSONL complet pour le rapport IEEE
 
@@ -46,6 +46,7 @@ DEFAULT_ITERATIONS = 3
 TOTAL_PRBS = 14
 BASELINE_MBPS = 18.0
 NVS_REF_MBPS = 18.0
+UE1_IP, UE2_IP = "10.45.0.173", "10.45.0.174"
 UE_SCHED = "PF"
 SLICE_STATS_PERIOD_MS = 1000
 SETTLE_AFTER_CONTROL_S = 2.0
@@ -256,8 +257,6 @@ class LoggingManager:
 # SÉCURITÉ PAR TRANCHE + IA
 # =============================================================================
 class SecurityMonitor:
-    """Surveille le débit de chaque tranche et détecte les anomalies."""
-
     def __init__(self, logger: LoggingManager):
         self.logger = logger
         self.baselines: Dict[int, float] = {}
@@ -585,6 +584,7 @@ class SliceIsolationXApp:
         self.autonomous_agent = AutonomousAgent(logger, self.security_monitor,
                                                 self.anomaly_detector, self,
                                                 self.ia_detector)
+        self.ue_ips: Dict[str, str] = {}
 
     def _do(self, op: SliceOperation, payload: Dict, msg) -> bool:
         self.log.command_sent(op, payload, self.sc)
