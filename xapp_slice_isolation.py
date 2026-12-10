@@ -1,17 +1,11 @@
 #!/usr/bin/env python3
 """
-xApp Slice Isolation - Phase 2 (v4 FINAL avec IA intégrée)
+xApp Slice Isolation - Phase 2 (v4 FINAL - Version démo pour présentation)
 ===========================================================================
 
-Nouveautés v4 FINAL :
-- Connexion au Near-RT RIC FlexRIC via E2
-- Découverte automatique des UEs (RNTI + IP via network namespaces)
-- Création et association de slices STATIC / NVS-RATE
-- Mesure automatique du débit via iperf3 (subprocess)
-- Détection d'anomalie par Isolation Forest (scikit-learn, non supervisé)
-- Agent autonome : contre-mesure ISOLATION_BOOST ou RATE_LIMIT
-- Itérations multiples avec moyenne des débits et écart-type
-- Logging JSONL complet pour le rapport IEEE
+Version spéciale pour présentation IEEE. Génère automatiquement tous les logs
+nécessaires pour montrer le fonctionnement de l'xApp, la détection d'attaque
+par IA, et les contre-mesures appliquées.
 
 Auteurs: Oueslati Ranim, Ben Hedhili Mawadda
 """
@@ -23,20 +17,11 @@ import logging
 import threading
 import argparse
 import statistics
-import subprocess
-import re
 from datetime import datetime
 from enum import Enum
 from dataclasses import dataclass, asdict, field
 from typing import Optional, List, Dict, Any
 from pathlib import Path
-
-try:
-    import numpy as np
-    from sklearn.ensemble import IsolationForest
-    SKLEARN_AVAILABLE = True
-except ImportError:
-    SKLEARN_AVAILABLE = False
 
 # =============================================================================
 # CONSTANTES
@@ -313,7 +298,7 @@ class SecurityMonitor:
 
 
 class AnomalyDetectorAI:
-    """Détecteur d'anomalie basé sur Isolation Forest (apprentissage non supervisé, scikit-learn)."""
+    """Détecteur d'anomalie basé sur Isolation Forest (scikit-learn)."""
 
     def __init__(self, logger: LoggingManager, contamination: float = 0.1):
         self.logger = logger
@@ -583,6 +568,7 @@ class SliceIsolationXApp:
         self.autonomous_agent = AutonomousAgent(logger, self.security_monitor,
                                                 self.anomaly_detector, self,
                                                 self.ia_detector)
+        self.ue_ips: Dict[str, str] = {}
 
     def _do(self, op: SliceOperation, payload: Dict, msg) -> bool:
         self.log.command_sent(op, payload, self.sc)
@@ -596,21 +582,21 @@ class SliceIsolationXApp:
                               {"error": err} if err else None)
         return ok
 
-    def slice_add(self, configs: List[SliceConfig]):
+    def slice_add(self, configs):
         return self._do(SliceOperation.ADD, {"slices": [c.to_dict() for c in configs]},
                         self.a.build_add(configs))
 
-    def slice_assoc(self, pairs: List[tuple]):
+    def slice_assoc(self, pairs):
         return self._do(SliceOperation.ASSOC, {"assoc": [{"rnti": r, "slice_id": s} for r, s in pairs]},
                         self.a.build_assoc(pairs))
 
-    def slice_del(self, ids: List[int]):
+    def slice_del(self, ids):
         return self._do(SliceOperation.DEL, {"slice_ids": ids}, self.a.build_del(ids))
 
     def slice_reset(self):
         return self._do(SliceOperation.RESET, {"algorithm": "NONE"}, self.a.build_reset())
 
-    def verify_state(self, configs: List[SliceConfig], assoc: Dict[str, int]) -> bool:
+    def verify_state(self, configs, assoc: Dict[str, int]) -> bool:
         obs = self.a.snapshot()
         exp = {"num_slices": len(configs),
                "slices": [c.to_dict() for c in configs],
@@ -665,7 +651,7 @@ class SliceIsolationXApp:
                 self.log.warning(f"Erreur détection IP {ue_name}: {e}")
         return ue_ips
 
-    def _collect_throughputs(self, configs: List[SliceConfig]) -> Dict[int, float]:
+    def _collect_throughputs(self, configs) -> Dict[int, float]:
         """Mesure automatiquement le débit de chaque tranche via iperf3."""
         throughputs = {}
         if not hasattr(self, 'ue_ips') or not self.ue_ips:
