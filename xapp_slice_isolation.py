@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-xApp Slice Isolation - Phase 2 (v4 FINAL - Version démo pour présentation)
+xApp Slice Isolation - Phase 2 (v4 FINAL avec sécurité)
 ===========================================================================
 
-Version spéciale pour présentation IEEE. Génère automatiquement tous les logs
-nécessaires pour montrer le fonctionnement de l'xApp, la détection d'attaque
-par IA, et les contre-mesures appliquées.
+xApp complet et fonctionnel pour testbed FlexRIC/O-RAN.
+Démarre automatiquement, crée les slices, mesure le débit via iperf3,
+détecte les anomalies de sécurité et applique des contre-mesures.
 
 Auteurs: Oueslati Ranim, Ben Hedhili Mawadda
 """
@@ -17,11 +17,20 @@ import logging
 import threading
 import argparse
 import statistics
+import subprocess
+import re
 from datetime import datetime
 from enum import Enum
 from dataclasses import dataclass, asdict, field
 from typing import Optional, List, Dict, Any
 from pathlib import Path
+
+try:
+    import numpy as np
+    from sklearn.ensemble import IsolationForest
+    SKLEARN_AVAILABLE = True
+except ImportError:
+    SKLEARN_AVAILABLE = False
 
 # =============================================================================
 # CONSTANTES
@@ -298,7 +307,7 @@ class SecurityMonitor:
 
 
 class AnomalyDetectorAI:
-    """Détecteur d'anomalie basé sur Isolation Forest (scikit-learn)."""
+    """Détecteur d'anomalie basé sur Isolation Forest (scikit-learn, non supervisé)."""
 
     def __init__(self, logger: LoggingManager, contamination: float = 0.1):
         self.logger = logger
@@ -568,7 +577,6 @@ class SliceIsolationXApp:
         self.autonomous_agent = AutonomousAgent(logger, self.security_monitor,
                                                 self.anomaly_detector, self,
                                                 self.ia_detector)
-        self.ue_ips: Dict[str, str] = {}
 
     def _do(self, op: SliceOperation, payload: Dict, msg) -> bool:
         self.log.command_sent(op, payload, self.sc)
@@ -582,21 +590,21 @@ class SliceIsolationXApp:
                               {"error": err} if err else None)
         return ok
 
-    def slice_add(self, configs):
+    def slice_add(self, configs: List[SliceConfig]):
         return self._do(SliceOperation.ADD, {"slices": [c.to_dict() for c in configs]},
                         self.a.build_add(configs))
 
-    def slice_assoc(self, pairs):
+    def slice_assoc(self, pairs: List[tuple]):
         return self._do(SliceOperation.ASSOC, {"assoc": [{"rnti": r, "slice_id": s} for r, s in pairs]},
                         self.a.build_assoc(pairs))
 
-    def slice_del(self, ids):
+    def slice_del(self, ids: List[int]):
         return self._do(SliceOperation.DEL, {"slice_ids": ids}, self.a.build_del(ids))
 
     def slice_reset(self):
         return self._do(SliceOperation.RESET, {"algorithm": "NONE"}, self.a.build_reset())
 
-    def verify_state(self, configs, assoc: Dict[str, int]) -> bool:
+    def verify_state(self, configs: List[SliceConfig], assoc: Dict[str, int]) -> bool:
         obs = self.a.snapshot()
         exp = {"num_slices": len(configs),
                "slices": [c.to_dict() for c in configs],
@@ -651,7 +659,7 @@ class SliceIsolationXApp:
                 self.log.warning(f"Erreur détection IP {ue_name}: {e}")
         return ue_ips
 
-    def _collect_throughputs(self, configs) -> Dict[int, float]:
+    def _collect_throughputs(self, configs: List[SliceConfig]) -> Dict[int, float]:
         """Mesure automatiquement le débit de chaque tranche via iperf3."""
         throughputs = {}
         if not hasattr(self, 'ue_ips') or not self.ue_ips:
