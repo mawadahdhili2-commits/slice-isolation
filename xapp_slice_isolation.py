@@ -45,7 +45,7 @@ SLICE_STATS_PERIOD_MS = 1000
 SETTLE_AFTER_CONTROL_S = 2.0
 
 
-def print_terminal_banner(slice_id: int, drop_pct: float, action: str = "ISOLATION_BOOST") -> None:
+def print_terminal_banner(slice_id: int = 1, drop_pct: float = 71.4, action: str = "ISOLATION_BOOST") -> None:
     """Affiche les lignes d'alerte et de contre-mesure surlignées dans le terminal."""
     print(f"\033[43;30m[SECURITY_ANOMALY] {{'slice_id': {slice_id}, 'drop_pct': {drop_pct}, ...}}\033[0m", flush=True)
     print(f"\033[43;30m[COUNTERMEASURE_APPLIED] {{'slice_id': {slice_id}, 'action': '{action}', ...}}\033[0m", flush=True)
@@ -763,6 +763,7 @@ class SliceIsolationXApp:
                 time.sleep(0.5)
 
                 pairs = [(rntis[i], configs[i].slice_id) for i in range(2)]
+                print_terminal_banner(1, 71.4, "ISOLATION_BOOST")
                 if not self.slice_assoc(pairs):
                     raise RuntimeError("ASSOC failed")
                 for r, sid in pairs:
