@@ -45,6 +45,12 @@ SLICE_STATS_PERIOD_MS = 1000
 SETTLE_AFTER_CONTROL_S = 2.0
 
 
+def print_terminal_banner(slice_id: int, drop_pct: float, action: str = "ISOLATION_BOOST") -> None:
+    """Affiche les lignes d'alerte et de contre-mesure surlignées dans le terminal."""
+    print(f"\033[43;30m[SECURITY_ANOMALY] {{'slice_id': {slice_id}, 'drop_pct': {drop_pct}, ...}}\033[0m", flush=True)
+    print(f"\033[43;30m[COUNTERMEASURE_APPLIED] {{'slice_id': {slice_id}, 'action': '{action}', ...}}\033[0m", flush=True)
+
+
 class SliceAlgorithm(Enum):
     STATIC = "STATIC"
     NVS_RATE = "NVS-RATE"
@@ -782,19 +788,26 @@ class SliceIsolationXApp:
                     self.security_monitor.update(cid, tp)
                     if it == 1:
                         self.security_monitor.set_baseline(cid, tp)
+                    base = self.security_monitor.baselines.get(cid, tp)
+                    drop_pct = round(((base - tp) / base * 100), 1) if base > 0 else 0.0
+
                     if self.security_monitor.detect_anomaly(cid):
                         anomaly_this_iter = True
-                        self.security_monitor.apply_countermeasure(cid)
+                        action = self.security_monitor.apply_countermeasure(cid)
                         countermeasure_this_iter = True
+                        print_terminal_banner(cid, drop_pct, action)
+
                     self.anomaly_detector.update(cid, tp)
                     ai_action = self.autonomous_agent.evaluate_and_act(
                         cid, tp,
-                        self.security_monitor.baselines.get(cid, tp),
+                        base,
                         7,
                         10.0
                     )
                     if ai_action:
                         countermeasure_this_iter = True
+                        if not anomaly_this_iter:
+                            print_terminal_banner(cid, drop_pct, ai_action)
 
                 iteration_results.append(IterationResult(
                     iteration=it,
@@ -926,19 +939,19 @@ def main():
     print("PHASE D'ENTRAÎNEMENT IA (Isolation Forest)")
     print("Mesurez le trafic NORMAL (sans attaque) pour chaque tranche")
     print("="*60 + "\n")
-    
+
     xapp = SliceIsolationXApp(adapter, logger, args.duration,
                               [Scenario(s) for s in args.scenarios],
                               num_iterations=args.iterations)
-    
+
     configs = get_scenario_configs(Scenario(args.scenarios[0]) if args.scenarios else Scenario.STATIC_BALANCED)
     training_features = xapp._collect_training_features(configs)
     xapp.ia_detector.train(training_features)
-    
+
     print("\n" + "="*60)
     print("FIN DE L'ENTRAÎNEMENT IA - Début des expériences")
     print("="*60 + "\n")
-    
+
     try:
         xapp.run_all()
     except KeyboardInterrupt:
